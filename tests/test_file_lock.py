@@ -24,11 +24,15 @@ class TestFileLockWindowsBoundary(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "a.lock"
             with mock.patch.object(file_lock.os, "name", "nt"):
-                with self.assertRaises(NotImplementedError):
+                with self.assertRaises(NotImplementedError) as ctx1:
                     file_lock.acquire(target, blocking=False)
-                with self.assertRaises(NotImplementedError):
+                self.assertIn("POSIX-only", str(ctx1.exception))
+                self.assertNotIn("v0.1.0", str(ctx1.exception))
+                with self.assertRaises(NotImplementedError) as ctx2:
                     with file_lock.fd_lock(0, blocking=False):
                         pass
+                self.assertIn("POSIX-only", str(ctx2.exception))
+                self.assertNotIn("v0.1.0", str(ctx2.exception))
             self.assertFalse(target.exists())
 
 
@@ -51,9 +55,11 @@ class TestFileLockPosix(unittest.TestCase):
 
             with lock as entered:
                 self.assertIs(entered, lock)
+                self.assertTrue(lock._entered)
                 os.write(entered.fileno(), b"pid=123\n")
 
-            # After exit: released, idempotent release, fileno and re-enter fail, file NOT unlinked
+            # After exit: released, entered flag reset, idempotent release, fileno and re-enter fail, file NOT unlinked
+            self.assertFalse(lock._entered)
             lock.release()
             with self.assertRaises(ValueError):
                 lock.fileno()
@@ -62,6 +68,27 @@ class TestFileLockPosix(unittest.TestCase):
                     pass
             self.assertTrue(lock_path.is_file())
             self.assertEqual(lock_path.read_bytes(), b"pid=123\n")
+
+    def test_nested_context_manager_raises_and_keeps_outer_lock_held(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "nested.lock"
+            lock = file_lock.acquire(lock_path, blocking=True)
+            with lock:
+                with self.assertRaises(RuntimeError) as ctx:
+                    with lock:
+                        self.fail("nested with on same FileLock must raise RuntimeError")
+                self.assertIn("already entered", str(ctx.exception))
+                # Outer lock must still be held after nested __enter__ fails
+                self.assertGreaterEqual(lock.fileno(), 0)
+                with self.assertRaises(file_lock.LockBusyError):
+                    file_lock.acquire(lock_path, blocking=False)
+
+            # Exiting outer context cleanly releases the lock and resets _entered
+            self.assertFalse(lock._entered)
+            with self.assertRaises(ValueError):
+                lock.fileno()
+            with file_lock.acquire(lock_path, blocking=False) as reacquired:
+                self.assertGreaterEqual(reacquired.fileno(), 0)
 
     def test_blocking_keyword_is_mandatory_and_mode_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

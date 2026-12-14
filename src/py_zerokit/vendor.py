@@ -51,6 +51,7 @@ _MODULE_FILES: dict[str, tuple[str, ...]] = {
 _SHA256_LINE_RE = re.compile(r"^# sha256 (\S+) ([0-9a-f]{64})$")
 _VERSION_LINE_RE = re.compile(r"^py-zerokit==([0-9][0-9A-Za-z._+-]*)$")
 _MODULES_LINE_RE = re.compile(r"^# modules: (.+)$")
+_MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RESERVED_SHA256_RE = re.compile(r"^#\s*sha256(?::|\s|$)")
 _RESERVED_MODULES_RE = re.compile(r"^#\s*modules\s*:")
 
@@ -87,6 +88,16 @@ def _parse_modules_arg(raw: str) -> list[str]:
     if not parts:
         raise ValueError("At least one module must be specified.")
     return _normalize_modules(parts)
+
+
+def _parse_manifest_modules(raw: str) -> list[str]:
+    parts = [item.strip() for item in raw.split(",") if item.strip()]
+    if not parts:
+        raise ValueError("At least one module must be specified.")
+    invalid = sorted({m for m in parts if not _MODULE_NAME_RE.match(m)})
+    if invalid:
+        raise ValueError(f"Invalid module name(s) in manifest: {', '.join(invalid)}")
+    return sorted(set(parts))
 
 
 def _normalize_modules(modules: Sequence[str]) -> list[str]:
@@ -188,7 +199,7 @@ def _parse_manifest_text(text: str, manifest_path: Path) -> tuple[str, list[str]
                 raise ValueError(
                     f"Duplicate modules entry on line {lineno} in manifest: {manifest_path}"
                 )
-            modules = _parse_modules_arg(mod_m.group(1))
+            modules = _parse_manifest_modules(mod_m.group(1))
             continue
         if _RESERVED_SHA256_RE.match(line):
             sha_m = _SHA256_LINE_RE.match(line)
@@ -333,11 +344,15 @@ def _sync(
             return 1
         try:
             manifest_raw = manifest_path.read_text(encoding="utf-8")
-            _, parsed_modules, parsed_hashes = _parse_manifest_text(manifest_raw, manifest_path)
+            parsed_version, parsed_modules, parsed_hashes = _parse_manifest_text(
+                manifest_raw, manifest_path
+            )
             if not _has_managed_header(manifest_raw):
                 raise ValueError(
                     f"Existing {_MANIFEST_NAME} is not managed by py-zerokit-vendor: {manifest_path}"
                 )
+            if parsed_version == __version__:
+                _normalize_modules(parsed_modules)
             existing_manifest_modules = parsed_modules
             existing_manifest_hashes = set(parsed_hashes)
         except (ValueError, OSError) as exc:
@@ -366,7 +381,13 @@ def _sync(
             )
             return 1
 
-    selected, rel_paths = _resolve_closure(target_modules)
+    try:
+        selected, rel_paths = _resolve_closure(target_modules)
+    except ValueError as exc:
+        sys.stderr.write(
+            f"ERROR: {exc} (upgrade {_DIST_NAME} if this manifest targets a newer version)\n"
+        )
+        return 1
 
     pkg_st = _lstat_or_none(pkg_dst)
     if pkg_st is not None:
@@ -508,7 +529,11 @@ def _check(dest: Path) -> int:
 
     if version == __version__:
         src_root = _pkg_root()
-        _, upstream_rels = _resolve_closure(modules)
+        try:
+            _, upstream_rels = _resolve_closure(modules)
+        except ValueError as exc:
+            sys.stderr.write(f"ERROR: {exc}\n")
+            return 1
         upstream_set = set(upstream_rels)
         manifest_set = set(expected_hashes)
         for rel_path in sorted(upstream_set - manifest_set):
@@ -538,10 +563,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="py-zerokit-vendor",
         description="Sync or verify vendored py_zerokit modules.",
+        allow_abbrev=False,
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sync_p = sub.add_parser("sync", help="Copy selected modules and write vendor.txt.")
+    sync_p = sub.add_parser(
+        "sync",
+        help="Copy selected modules and write vendor.txt.",
+        allow_abbrev=False,
+    )
     sync_p.add_argument("--dest", required=True, help="Target _vendor directory.")
     mode_grp = sync_p.add_mutually_exclusive_group(required=True)
     mode_grp.add_argument(
@@ -563,7 +593,11 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    check_p = sub.add_parser("check", help="Verify vendored files against vendor.txt.")
+    check_p = sub.add_parser(
+        "check",
+        help="Verify vendored files against vendor.txt.",
+        allow_abbrev=False,
+    )
     check_p.add_argument("--dest", required=True, help="Target _vendor directory.")
     return parser
 

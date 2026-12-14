@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
+### Changed
+- **Breaking** (`py_zerokit.toml`): removed implementation-specific `TOMLI_VERSION` from public exports; keep using `TOML_SPEC` (`"1.1.0"`) for the supported TOML specification version (`_tomli.__version__` and `THIRD_PARTY_NOTICES` remain available for provenance).
+- **Breaking** (`py_zerokit.vendor`): disabled `argparse` option abbreviation (`allow_abbrev=False`) on the root, `sync`, and `check` parsers so abbreviated flags such as `--d`, `--m`, or `--f` are rejected with exit code `2`.
+- **Contract** (`py_zerokit.file_lock`): disallowed nested `with lock:` on the same `FileLock` instance (raises `RuntimeError` while keeping the outer lock held until the outer context exits) and documented `FileLock` as a return-type handle with `acquire()` as the sole supported entry point and a private constructor signature.
+- **Forward-compatibility** (`py_zerokit.vendor`): decoupled `vendor.txt` manifest syntax parsing from the local `_PUBLIC_MODULES` allowlist so older CLI versions can still verify newer cross-version manifests offline, while catching unknown-module closure errors cleanly with `ERROR:` on `stderr` and exit code `1`.
+
+### Fixed
+- `py_zerokit.atomic_io`: prevented secondary `os.close(dir_fd)` failures during exception unwinding from masking the primary exception.
+- `py_zerokit.atomic_io` & `py_zerokit.file_lock`: replaced version-hardcoded `"in v0.1.0"` text in Windows `NotImplementedError` messages with version-agnostic `"is POSIX-only"`.
+- Docs: added Simplified Chinese documentation (`README.zh-CN.md`) and ensured `README.md` uses PyPI-safe absolute GitHub URLs.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

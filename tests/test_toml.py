@@ -3,24 +3,30 @@ from __future__ import annotations
 import datetime
 from decimal import Decimal
 import io
+from pathlib import Path
 import unittest
 
 from py_zerokit import toml
 from py_zerokit import _tomli
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 
 class TestToml(unittest.TestCase):
     def test_exports_and_constants(self) -> None:
         self.assertEqual(toml.TOML_SPEC, "1.1.0")
-        self.assertEqual(toml.TOMLI_VERSION, "2.4.1")
+        self.assertFalse(hasattr(toml, "TOMLI_VERSION"))
+        self.assertNotIn("TOMLI_VERSION", toml.__all__)
         self.assertIs(toml.loads, _tomli.loads)
         self.assertIs(toml.load, _tomli.load)
         self.assertIs(toml.TOMLDecodeError, _tomli.TOMLDecodeError)
         self.assertTrue(issubclass(toml.TOMLDecodeError, ValueError))
         self.assertEqual(
             sorted(toml.__all__),
-            ["TOMLDecodeError", "TOMLI_VERSION", "TOML_SPEC", "load", "loads"],
+            ["TOMLDecodeError", "TOML_SPEC", "load", "loads"],
         )
+        notices = (REPO_ROOT / "THIRD_PARTY_NOTICES").read_text(encoding="utf-8")
+        self.assertIn(f"tomli {_tomli.__version__}", notices)
 
     def test_toml_1_0_features_and_parse_float(self) -> None:
         doc = """

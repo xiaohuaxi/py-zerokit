@@ -28,7 +28,7 @@ class UnsafeLockFileError(OSError):
 
 def _load_fcntl() -> Any:
     if os.name == "nt":
-        raise NotImplementedError("py_zerokit.file_lock is POSIX-only in v0.1.0")
+        raise NotImplementedError("py_zerokit.file_lock is POSIX-only")
     try:
         import fcntl
     except ImportError as exc:  # pragma: no cover - non-POSIX platform without fcntl
@@ -52,12 +52,19 @@ def _flock_ex(fcntl_mod: Any, fd: int, *, blocking: bool, target_desc: str) -> N
 
 
 class FileLock:
-    """Already-acquired exclusive POSIX flock handle (returned by ``acquire()``)."""
+    """Already-acquired exclusive POSIX flock handle (returned by ``acquire()``).
+
+    Do not instantiate ``FileLock`` directly; ``acquire()`` is the sole supported
+    entry point. ``FileLock`` is exported for type annotations only, and its
+    constructor signature is private and not guaranteed to remain compatible
+    across versions.
+    """
 
     def __init__(self, path: Path, fd: int, fcntl_mod: Any) -> None:
         self._path = path
         self._fd = fd
         self._fcntl = fcntl_mod
+        self._entered: bool = False
 
     @property
     def path(self) -> Path:
@@ -70,6 +77,7 @@ class FileLock:
 
     def release(self) -> None:
         """Idempotently unlock and close the lock fd without ever unlinking the file."""
+        self._entered = False
         fd = self._fd
         if fd < 0:
             return
@@ -82,9 +90,15 @@ class FileLock:
     def __enter__(self) -> FileLock:
         if self._fd < 0:
             raise ValueError("Cannot enter a released FileLock")
+        if self._entered:
+            raise RuntimeError(
+                "FileLock is already entered; re-entrant 'with' is not supported"
+            )
+        self._entered = True
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._entered = False
         self.release()
 
 

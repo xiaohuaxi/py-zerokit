@@ -16,10 +16,14 @@ class TestAtomicIOWindowsBoundary(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "out.txt"
             with mock.patch.object(atomic_io.os, "name", "nt"):
-                with self.assertRaises(NotImplementedError):
+                with self.assertRaises(NotImplementedError) as ctx1:
                     atomic_io.atomic_write_bytes(target, b"hello")
-                with self.assertRaises(NotImplementedError):
+                self.assertIn("POSIX-only", str(ctx1.exception))
+                self.assertNotIn("v0.1.0", str(ctx1.exception))
+                with self.assertRaises(NotImplementedError) as ctx2:
                     atomic_io.atomic_write_text(target, "hello")
+                self.assertIn("POSIX-only", str(ctx2.exception))
+                self.assertNotIn("v0.1.0", str(ctx2.exception))
             self.assertFalse(target.exists())
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
@@ -294,6 +298,39 @@ class TestAtomicIOPosix(unittest.TestCase):
                     with self.assertRaises(OSError) as fd_ctx:
                         os.fstat(fd)
                     self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+
+    def test_dir_fd_close_error_does_not_mask_primary_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "cfg.toml"
+            real_open = os.open
+            real_close = os.close
+            dir_fds: list[int] = []
+
+            def tracking_open(path: str, flags: int, *args: int) -> int:
+                fd = real_open(path, flags, *args)
+                if path == str(root) and (flags & os.O_RDONLY) == os.O_RDONLY and not (flags & os.O_CREAT):
+                    dir_fds.append(fd)
+                return fd
+
+            def failing_dir_close(fd: int) -> None:
+                if fd in dir_fds:
+                    real_close(fd)
+                    raise OSError(errno.EIO, "simulated dir_fd close failure")
+                real_close(fd)
+
+            with mock.patch.object(atomic_io.os, "open", side_effect=tracking_open):
+                with mock.patch.object(atomic_io.os, "close", side_effect=failing_dir_close):
+                    with mock.patch.object(
+                        atomic_io.os, "write", side_effect=OSError(errno.ENOSPC, "disk full")
+                    ):
+                        with self.assertRaises(OSError) as ctx:
+                            atomic_io.atomic_write_bytes(target, b"payload")
+            self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+            self.assertEqual(len(dir_fds), 1)
+            with self.assertRaises(OSError) as fd_ctx:
+                os.fstat(dir_fds[0])
+            self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
 
 
 if __name__ == "__main__":

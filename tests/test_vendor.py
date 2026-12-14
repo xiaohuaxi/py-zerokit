@@ -506,6 +506,9 @@ class TestVendorCLI(unittest.TestCase):
                 hdr + "py-zerokit==0.1.0\n# modules: toml\n# modules: atomic_io\n" + valid_sha,
                 # Malformed reserved # modules: lines (including whitespace before colon)
                 hdr + "py-zerokit==0.1.0\n# modules:\n" + valid_sha,
+                hdr + "py-zerokit==0.1.0\n# modules: , , \n" + valid_sha,
+                hdr + "py-zerokit==0.1.0\n# modules: 123bad\n" + valid_sha,
+                hdr + "py-zerokit==0.1.0\n# modules: toml, bad-name\n" + valid_sha,
                 hdr + "py-zerokit==0.1.0\n# modules: toml\n# modules : file_lock\n" + valid_sha,
                 # Malformed reserved # sha256 line (short / uppercase / extra token)
                 hdr + "py-zerokit==0.1.0\n# modules: toml\n# sha256 py_zerokit/toml.py deadbeef\n",
@@ -531,6 +534,96 @@ class TestVendorCLI(unittest.TestCase):
             # Empty list passed directly to _normalize_modules
             with self.assertRaises(ValueError):
                 vendor._normalize_modules([])
+
+    def test_cross_version_manifest_with_future_module_and_same_version_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "_vendor"
+            rc, _, err = self._run_cli("sync", "--dest", str(dest), "--modules", "toml")
+            self.assertEqual(rc, 0, msg=err)
+
+            # Simulate a future 99.0.0 manifest that includes an unknown module "future_mod"
+            future_file = dest / "py_zerokit" / "future_mod.py"
+            future_bytes = b'"""Future module."""\n'
+            future_file.write_bytes(future_bytes)
+            future_sha = vendor._sha256_bytes(future_bytes)
+
+            mpath = dest / "vendor.txt"
+            orig_manifest = mpath.read_text(encoding="utf-8")
+            future_manifest = (
+                orig_manifest.replace(
+                    f"py-zerokit=={py_zerokit.__version__}", "py-zerokit==99.0.0"
+                ).replace("# modules: toml", "# modules: toml, future_mod, toml")
+                + f"# sha256 py_zerokit/future_mod.py {future_sha}\n"
+            )
+            mpath.write_text(future_manifest, encoding="utf-8")
+
+            # 1. Older CLI check succeeds offline on future cross-version manifest
+            rc_chk, out_chk, err_chk = self._run_cli("check", "--dest", str(dest))
+            self.assertEqual(rc_chk, 0, msg=err_chk)
+            self.assertIn("OK:", out_chk)
+            self.assertIn("future_mod, toml", out_chk)
+
+            # 2. --refresh on manifest with unknown module reports ERROR and exits 1
+            rc_ref, _, err_ref = self._run_cli("sync", "--dest", str(dest), "--refresh")
+            self.assertEqual(rc_ref, 1)
+            self.assertIn("ERROR:", err_ref)
+            self.assertIn("future_mod", err_ref)
+
+            # 3. Same-version manifest tampered with unknown module fails check with ERROR and exits 1
+            same_ver_manifest = future_manifest.replace(
+                "py-zerokit==99.0.0", f"py-zerokit=={py_zerokit.__version__}"
+            )
+            mpath.write_text(same_ver_manifest, encoding="utf-8")
+            rc_same, _, err_same = self._run_cli("check", "--dest", str(dest))
+            self.assertEqual(rc_same, 1)
+            self.assertIn("ERROR:", err_same)
+            self.assertIn("future_mod", err_same)
+
+            # 4. Same-version manifest with unknown module blocks sync without --force and preserves files
+            rc_block, _, err_block = self._run_cli(
+                "sync", "--dest", str(dest), "--modules", "toml"
+            )
+            self.assertEqual(rc_block, 1)
+            self.assertIn("refusing to overwrite", err_block)
+            self.assertIn("future_mod", err_block)
+            self.assertEqual(mpath.read_text(encoding="utf-8"), same_ver_manifest)
+            self.assertEqual(future_file.read_bytes(), future_bytes)
+
+            # 5. Adding --force allows overwriting the corrupt same-version manifest
+            rc_force, out_force, err_force = self._run_cli(
+                "sync", "--dest", str(dest), "--modules", "toml", "--force"
+            )
+            self.assertEqual(rc_force, 0, msg=err_force)
+            self.assertIn("Synced py-zerokit==", out_force)
+            self.assertFalse(future_file.exists())
+
+            # 6. Explicit sync --modules on cross-version manifest does not misclassify it as unmanaged/corrupt
+            future_file.write_bytes(future_bytes)
+            mpath.write_text(future_manifest, encoding="utf-8")
+            rc_sync, out_sync, err_sync = self._run_cli(
+                "sync", "--dest", str(dest), "--modules", "toml"
+            )
+            self.assertEqual(rc_sync, 0, msg=err_sync)
+            self.assertIn("Synced py-zerokit==", out_sync)
+            self.assertFalse(future_file.exists())
+
+    def test_cli_disallows_abbreviated_options(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = str(Path(tmp) / "_vendor")
+            abbreviated_invocations = [
+                ["sync", "--d", dest, "--modules", "toml"],
+                ["sync", "--dest", dest, "--m", "toml"],
+                ["sync", "--dest", dest, "--modules", "toml", "--f"],
+                ["sync", "--dest", dest, "--r"],
+                ["check", "--d", dest],
+            ]
+            for argv in abbreviated_invocations:
+                out = io.StringIO()
+                err = io.StringIO()
+                with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+                    with self.assertRaises(SystemExit) as ctx:
+                        vendor.main(argv)
+                self.assertEqual(ctx.exception.code, 2, msg=f"argv={argv!r}, stderr={err.getvalue()!r}")
 
     def test_detect_source_variants(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -5,12 +5,10 @@ from __future__ import annotations
 from ._tomli import TOMLDecodeError, load, loads
 
 TOML_SPEC: str = "1.1.0"
-TOMLI_VERSION: str = "2.4.1"
 
 __all__ = [
     "TOMLDecodeError",
     "TOML_SPEC",
-    "TOMLI_VERSION",
     "load",
     "loads",
 ]

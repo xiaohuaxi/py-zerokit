@@ -6,11 +6,11 @@ Zero-dependency Python 3.9+ stdlib primitives (dual-mode: `pip install` or modul
 
 `py-zerokit` is not just a compatibility shim for older Python versions—it consolidates frequently reused, domain-agnostic pure-stdlib building blocks (both purpose-built safety primitives such as `atomic_io` and `file_lock`, and unmodified industrial-grade pure-Python libraries such as `tomli`) in one place for both new and legacy Python 3.9+ projects to install or vendor on demand. Written strictly against the Python 3.9+ standard library with relative imports only, every runtime module can be installed normally **or** vendored individually into a zero-dependency project without rewriting imports.
 
-## Modules (`v0.1.0`)
+## Modules (`v0.2.0`)
 
 | Module | Platform | Summary |
 | --- | --- | --- |
-| `py_zerokit.toml` | All (Linux, macOS, Windows) | Consistent TOML 1.1.0 parser (`loads`, `load`, `TOMLDecodeError`, `TOML_SPEC`, `TOMLI_VERSION`) backed by unmodified `tomli 2.4.1` across all Python 3.9+ versions. |
+| `py_zerokit.toml` | All (Linux, macOS, Windows) | Consistent TOML 1.1.0 parser (`loads`, `load`, `TOMLDecodeError`, `TOML_SPEC`) backed by unmodified `tomli 2.4.1` across all Python 3.9+ versions. |
 | `py_zerokit.atomic_io` | POSIX (Windows: importable, calls raise `NotImplementedError`) | Crash-safe atomic file writes (`atomic_write_bytes`, `atomic_write_text`) with private `0o600` default, `umask`-independent `fchmod`, parent-symlink tolerance, final-component symlink/non-regular rejection (`UnsafeTargetError`), and parent directory `fsync` (`DirectorySyncError`). |
 | `py_zerokit.file_lock` | POSIX (Windows: importable, calls raise `NotImplementedError`) | Exclusive POSIX `flock` locks (`acquire`, `FileLock`, `fd_lock`) with explicit `blocking` keyword, non-`OSError` `LockBusyError`, `O_NOFOLLOW` + regular-file/UID checks (`UnsafeLockFileError`), and never unlinking lock files. |
 
@@ -34,6 +34,8 @@ with file_lock.acquire("/tmp/state.lock", blocking=True) as lock:
 
 > **Note on `atomic_io` directory `fsync` durability**: After `os.replace()`, `atomic_io` calls `fsync` on the parent directory for crash durability. On filesystems/platforms where directory `fsync` is unsupported (reporting `EINVAL`, `ENOSYS`, `ENOTSUP`, `EOPNOTSUPP`, or `EISDIR`), directory sync is gracefully skipped while atomic replacement and file-level `fsync` still apply. Genuine I/O, read-only, or permission errors (such as `EIO`, `EROFS`, `EPERM`, or `EBADF`) are never silently swallowed and raise `DirectorySyncError` (with the new file already visible).
 
+> **Note on `FileLock` construction & re-entry**: `FileLock` is exported as a return-type handle for type annotations only—`acquire()` is the sole supported entry point, and the `FileLock` constructor signature is private and not guaranteed to remain compatible across versions. Re-entering the same `FileLock` instance with nested `with lock:` raises `RuntimeError` while keeping the outer lock held.
+
 ## Mode 2: Module-Level Vendoring (`py-zerokit-vendor`)
 
 `py-zerokit` ships a zero-dependency CLI (`py-zerokit-vendor` / `python3 -m py_zerokit.vendor`) that copies only the requested modules, license notices, and a deterministic `vendor.txt` manifest (SHA-256 per file) into your repository. `vendor.py` itself is never copied into downstream projects.
@@ -42,7 +44,7 @@ with file_lock.acquire("/tmp/state.lock", blocking=True) as lock:
 
 ```bash
 # Via uvx (no local install required)
-uvx --from "py-zerokit==0.1.0" py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock
+uvx --from "py-zerokit==0.2.0" py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock
 
 # Or from an installed environment
 python3 -m py_zerokit.vendor sync --dest ./scripts/_vendor --modules toml

@@ -33,7 +33,7 @@ class DirectorySyncError(OSError):
 
 def _require_posix() -> None:
     if os.name == "nt":
-        raise NotImplementedError("py_zerokit.atomic_io is POSIX-only in v0.1.0")
+        raise NotImplementedError("py_zerokit.atomic_io is POSIX-only")
 
 
 def _validate_mode(mode: int) -> None:
@@ -98,6 +98,7 @@ def atomic_write_bytes(
         if exc.errno not in _UNSUPPORTED_DIR_SYNC_ERRNOS:
             raise
 
+    primary_exc = False
     try:
         with memoryview(data).cast("B") as view:
             tmp_name = f".pyzk.{os.getpid()}.{secrets.token_hex(8)}.tmp"
@@ -144,9 +145,18 @@ def atomic_write_bytes(
                         f"os.replace() succeeded, but parent directory fsync failed: {exc.strerror or exc}",
                         parent_dir,
                     ) from exc
+    except BaseException:
+        primary_exc = True
+        raise
     finally:
         if dir_fd >= 0:
-            os.close(dir_fd)
+            if primary_exc:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
+            else:
+                os.close(dir_fd)
 
 
 def atomic_write_text(
