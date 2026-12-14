@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import unittest
@@ -84,6 +85,32 @@ class TestPackagingHygiene(unittest.TestCase):
                                 actual.add(alias.name)
             self.assertNotIn("vendor", actual)
             self.assertEqual(actual, set(declared), msg=f"Dep mismatch for {mod_name}")
+
+    def test_readme_is_pypi_safe(self) -> None:
+        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        # Strip fenced code blocks before inspecting Markdown links and alerts.
+        stripped = re.sub(r"(?ms)^```[^\n]*\n.*?^```[ \t]*$", "", readme_text)
+
+        # Disallow GitHub-specific alert syntax unsupported by PyPI.
+        gh_alerts = re.findall(
+            r"(?mi)^\s*>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$",
+            stripped,
+        )
+        self.assertEqual(gh_alerts, [], msg=f"GitHub-only alert syntax in README.md: {gh_alerts}")
+
+        # Collect Markdown inline links/images, reference definitions, and HTML href/src targets.
+        targets: list[str] = []
+        targets.extend(re.findall(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)", stripped))
+        targets.extend(re.findall(r"(?m)^\s*\[[^\]]+\]:\s*(\S+)", stripped))
+        targets.extend(re.findall(r'(?i)(?:href|src)\s*=\s*["\']([^"\']+)["\']', stripped))
+
+        self.assertTrue(targets, msg="Expected at least one link in README.md")
+        bad_targets = [t for t in targets if not t.startswith(("https://", "http://"))]
+        self.assertEqual(
+            bad_targets,
+            [],
+            msg=f"README.md contains non-absolute links/images that break on PyPI: {bad_targets}",
+        )
 
 
 if __name__ == "__main__":

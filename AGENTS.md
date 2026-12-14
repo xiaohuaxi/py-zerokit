@@ -29,5 +29,8 @@
 - **静态依赖表与 `vendor.py` 隔离**：`src/py_zerokit/vendor.py` 中的静态模块依赖表与包内真实相对导入必须保持一致（由 `scripts/check_coverage.py` 与 `tests/test_packaging_hygiene.py` 通过 AST 守卫校验）；运行时模块绝不导入 `vendor.py`，`vendor.py` 同步时永不拷贝自身。
 - **`_tomli/` 不可手改与许可单源同步**：`src/py_zerokit/_tomli/` 原样保留上游 `tomli 2.4.1` 源码及元数据，严禁手工修改或合并；根目录与 `src/py_zerokit/` 下的 `LICENSE`、`THIRD_PARTY_NOTICES` 必须保持逐字节一致。升级 `_tomli/` 时须核对官方 sdist SHA-256 并同步更新 `THIRD_PARTY_NOTICES`、`toml.py` 常量与相关测试。
 - **平台边界**：`toml` 全平台可用；`atomic_io` 与 `file_lock` 在 `v0.1.x` 限定 POSIX，Windows 上必须可无错导入且调用时在产生副作用前抛出 `NotImplementedError`（`file_lock` 须延迟导入 `fcntl`）。
+- **全英文代码与测试**：`src/`、`tests/`、`scripts/` 下的代码、注释、docstring、CLI 帮助与报错文案一律使用纯英文，不夹杂中文说明（仅允许测试数据中明确标注的 UTF-8 多字节输入样本，如中文文件名测试）。
+- **公共 API 与参数命名强前向兼容**：新增模块、公开函数、类、异常及参数命名须慎重审定并保持前向兼容，不随意改名或破坏既有默认语义。
+- **PyPI 渲染与 `README.md` 链接**：`README.md` 直接渲染到 PyPI，须仅用标准 GFM（禁用 `> [!NOTE]` 等 GitHub 专属语法）且所有链接与图片均使用完整 GitHub 绝对 URL（由 `tests/test_packaging_hygiene.py` 校验）。
 - **测试与覆盖率门禁**：提交前运行 `python3 scripts/check_coverage.py --require-branch`，自有模块（`__init__.py`、`toml.py`、`atomic_io.py`、`file_lock.py`、`vendor.py`）须满足纯语句覆盖率 ≥ 95%、纯分支覆盖率 ≥ 95%（`_tomli/` 排除在自研覆盖率分母外，但保持 TOML 1.0/1.1 回归测试），且通过 `-W error::ResourceWarning` 检查、关键失败分支显式断言 fd 已关闭以及 AST 契约检查。
 - **提交前密钥扫描**：运行 `gitleaks detect --source . -v --redact` 确认 0 leaks。

@@ -1,5 +1,7 @@
 # py-zerokit
 
+English | [简体中文](https://github.com/xiaohuaxi/py-zerokit/blob/main/README.zh-CN.md)
+
 Zero-dependency Python 3.9+ stdlib primitives (dual-mode: `pip install` or module-level vendoring).
 
 `py-zerokit` is not just a compatibility shim for older Python versions—it consolidates frequently reused, domain-agnostic pure-stdlib building blocks (both purpose-built safety primitives such as `atomic_io` and `file_lock`, and unmodified industrial-grade pure-Python libraries such as `tomli`) in one place for both new and legacy Python 3.9+ projects to install or vendor on demand. Written strictly against the Python 3.9+ standard library with relative imports only, every runtime module can be installed normally **or** vendored individually into a zero-dependency project without rewriting imports.
@@ -79,4 +81,4 @@ py-zerokit-vendor check --dest ./src/my_pkg/_vendor
 
 ## License
 
-MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) (for unmodified `tomli 2.4.1`, MIT License).
+MIT License. See [LICENSE](https://github.com/xiaohuaxi/py-zerokit/blob/main/LICENSE) and [THIRD_PARTY_NOTICES](https://github.com/xiaohuaxi/py-zerokit/blob/main/THIRD_PARTY_NOTICES) (for unmodified `tomli 2.4.1`, MIT License).
