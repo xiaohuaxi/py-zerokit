@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "py-zerokit"
+version = "0.1.0"
+description = "Zero-dependency Python 3.9+ stdlib primitives (dual-mode: pip install or module-level vendoring)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
+dependencies = []
+keywords = [
+    "stdlib",
+    "zero-dependency",
+    "toml",
+    "atomic-write",
+    "file-lock",
+    "vendoring",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+
+[[project.authors]]
+name = "xiaohuaxi"
+
+[project.urls]
+Homepage = "https://github.com/xiaohuaxi/py-zerokit"
+Documentation = "https://github.com/xiaohuaxi/py-zerokit#readme"
+Repository = "https://github.com/xiaohuaxi/py-zerokit"
+Changelog = "https://github.com/xiaohuaxi/py-zerokit/blob/main/CHANGELOG.md"
+Issues = "https://github.com/xiaohuaxi/py-zerokit/issues"
+
+[project.scripts]
+py-zerokit-vendor = "py_zerokit.vendor:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["py_zerokit*"]
+
+[tool.setuptools.package-data]
+py_zerokit = ["py.typed", "LICENSE", "THIRD_PARTY_NOTICES"]
+"py_zerokit._tomli" = ["py.typed", "LICENSE"]

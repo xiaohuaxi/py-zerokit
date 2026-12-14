@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test-posix:
+    name: POSIX tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+            coverage: true
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: ubuntu-latest
+            python-version: "3.14"
+          - os: macos-15
+            python-version: "3.12"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run AST checks, unit tests, and >=95% statement/branch coverage gate
+        if: matrix.coverage == true
+        run: |
+          python -m pip install --upgrade pip coverage build twine
+          python scripts/check_coverage.py --require-branch -v
+
+      - name: Build and verify wheel & sdist (clean venv smoke)
+        if: matrix.coverage == true
+        run: |
+          set -euo pipefail
+          python -m build
+          python -m twine check dist/*
+          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP}/py-zerokit-smoke-XXXXXX")"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          python -m venv "$SMOKE_DIR/venv"
+          VENV_PY="$SMOKE_DIR/venv/bin/python"
+          VENV_CLI="$SMOKE_DIR/venv/bin/py-zerokit-vendor"
+          (
+            cd "$SMOKE_DIR"
+            unset PYTHONPATH
+            "$VENV_PY" -m pip install --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
+            "$VENV_CLI" sync --dest "$SMOKE_DIR/_vendor" --modules toml,atomic_io,file_lock
+            "$VENV_CLI" check --dest "$SMOKE_DIR/_vendor"
+            "$VENV_PY" -c "import py_zerokit; from py_zerokit import toml, atomic_io, file_lock; assert toml.loads('a = {b = 1,}') == {'a': {'b': 1}}"
+          )
+
+      - name: Run AST checks and unit tests
+        if: matrix.coverage != true
+        run: python scripts/check_coverage.py --no-coverage -v
+
+      - name: Verify macOS system Python 3.9 compatibility
+        if: runner.os == 'macOS'
+        run: |
+          if [ -x /usr/bin/python3 ]; then
+            /usr/bin/python3 --version
+            /usr/bin/python3 scripts/check_coverage.py --no-coverage -v
+          fi
+
+  test-windows:
+    name: Windows smoke (import + toml + vendor + NotImplementedError)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run AST checks and Windows unit tests
+        run: python scripts/check_coverage.py --no-coverage -v

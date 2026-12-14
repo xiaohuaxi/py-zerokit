@@ -1,0 +1,138 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: Run tests, coverage gate, build & verify distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify release tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python - <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0, "src")
+          import py_zerokit
+          from py_zerokit import toml
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          want = f"v{py_zerokit.__version__}"
+          pyproject = toml.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          proj_ver = pyproject["project"]["version"]
+          assert proj_ver == py_zerokit.__version__, f"pyproject {proj_ver!r} != __version__ {py_zerokit.__version__!r}"
+          assert tag == want, f"tag {tag!r} != expected {want!r}"
+          print(f"Release tag verified: {tag}")
+          PY
+
+      - name: Install build, coverage, and twine tooling
+        run: python -m pip install --upgrade pip coverage build twine
+
+      - name: Run AST checks, unit tests & >=95% statement/branch coverage gate
+        run: python scripts/check_coverage.py --require-branch -v
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Verify distributions with twine and inspect wheel/sdist contents
+        run: |
+          python -m twine check dist/*
+          python - <<'PY'
+          import pathlib, tarfile, zipfile
+
+          dist_dir = pathlib.Path("dist")
+          wheels = list(dist_dir.glob("*.whl"))
+          sdists = list(dist_dir.glob("*.tar.gz"))
+          assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
+
+          required_pkg_files = {
+              "py_zerokit/__init__.py",
+              "py_zerokit/LICENSE",
+              "py_zerokit/THIRD_PARTY_NOTICES",
+              "py_zerokit/py.typed",
+              "py_zerokit/toml.py",
+              "py_zerokit/atomic_io.py",
+              "py_zerokit/file_lock.py",
+              "py_zerokit/vendor.py",
+              "py_zerokit/_tomli/__init__.py",
+              "py_zerokit/_tomli/_parser.py",
+              "py_zerokit/_tomli/_re.py",
+              "py_zerokit/_tomli/_types.py",
+              "py_zerokit/_tomli/LICENSE",
+              "py_zerokit/_tomli/py.typed",
+          }
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              whl_names = set(zf.namelist())
+          missing_whl = sorted(required_pkg_files - whl_names)
+          assert not missing_whl, f"Missing from wheel: {missing_whl}"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              sdist_names = set(tf.getnames())
+          for rel in sorted(required_pkg_files):
+              assert any(n.endswith(f"/src/{rel}") for n in sdist_names), f"Missing from sdist: {rel}"
+
+          print(f"Verified wheel ({len(whl_names)} entries) and sdist ({len(sdist_names)} entries)")
+          PY
+
+      - name: Clean venv wheel install & py-zerokit-vendor smoke test
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP}/py-zerokit-publish-smoke-XXXXXX")"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          python -m venv "$SMOKE_DIR/venv"
+          VENV_PY="$SMOKE_DIR/venv/bin/python"
+          VENV_CLI="$SMOKE_DIR/venv/bin/py-zerokit-vendor"
+          (
+            cd "$SMOKE_DIR"
+            unset PYTHONPATH
+            "$VENV_PY" -m pip install --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
+            "$VENV_CLI" sync --dest "$SMOKE_DIR/_vendor" --modules toml,atomic_io,file_lock
+            "$VENV_CLI" check --dest "$SMOKE_DIR/_vendor"
+            "$VENV_PY" -c "import py_zerokit; from py_zerokit import toml, atomic_io, file_lock; assert toml.TOML_SPEC == '1.1.0'"
+          )
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI via Trusted Publisher OIDC
+    needs: [test-and-build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: pypi
+      url: https://pypi.org/p/py-zerokit
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distribution to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

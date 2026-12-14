@@ -1,0 +1,82 @@
+# py-zerokit
+
+Zero-dependency Python 3.9+ stdlib primitives (dual-mode: `pip install` or module-level vendoring).
+
+`py-zerokit` is not just a compatibility shim for older Python versions—it consolidates frequently reused, domain-agnostic pure-stdlib building blocks (both purpose-built safety primitives such as `atomic_io` and `file_lock`, and unmodified industrial-grade pure-Python libraries such as `tomli`) in one place for both new and legacy Python 3.9+ projects to install or vendor on demand. Written strictly against the Python 3.9+ standard library with relative imports only, every runtime module can be installed normally **or** vendored individually into a zero-dependency project without rewriting imports.
+
+## Modules (`v0.1.0`)
+
+| Module | Platform | Summary |
+| --- | --- | --- |
+| `py_zerokit.toml` | All (Linux, macOS, Windows) | Consistent TOML 1.1.0 parser (`loads`, `load`, `TOMLDecodeError`, `TOML_SPEC`, `TOMLI_VERSION`) backed by unmodified `tomli 2.4.1` across all Python 3.9+ versions. |
+| `py_zerokit.atomic_io` | POSIX (Windows: importable, calls raise `NotImplementedError`) | Crash-safe atomic file writes (`atomic_write_bytes`, `atomic_write_text`) with private `0o600` default, `umask`-independent `fchmod`, parent-symlink tolerance, final-component symlink/non-regular rejection (`UnsafeTargetError`), and parent directory `fsync` (`DirectorySyncError`). |
+| `py_zerokit.file_lock` | POSIX (Windows: importable, calls raise `NotImplementedError`) | Exclusive POSIX `flock` locks (`acquire`, `FileLock`, `fd_lock`) with explicit `blocking` keyword, non-`OSError` `LockBusyError`, `O_NOFOLLOW` + regular-file/UID checks (`UnsafeLockFileError`), and never unlinking lock files. |
+
+## Mode 1: Standard `pip install`
+
+```bash
+pip install py-zerokit
+```
+
+```python
+from py_zerokit import atomic_io, file_lock, toml
+
+cfg = toml.loads('title = "demo"\nitems = {a = 1, b = 2,}\n')
+atomic_io.atomic_write_text("/tmp/state.json", "{}\n", mode=0o600)
+
+with file_lock.acquire("/tmp/state.lock", blocking=True) as lock:
+    ...
+```
+
+> **Note on `TOMLDecodeError`**: Always catch `py_zerokit.toml.TOMLDecodeError` (or its base class `ValueError`). Because `py_zerokit.toml` uses the bundled `tomli 2.4.1` on every Python version to avoid TOML 1.0 vs 1.1 divergence across Python 3.9+, `py_zerokit.toml.TOMLDecodeError` is distinct from stdlib `tomllib.TOMLDecodeError`.
+
+> **Note on `atomic_io` directory `fsync` durability**: After `os.replace()`, `atomic_io` calls `fsync` on the parent directory for crash durability. On filesystems/platforms where directory `fsync` is unsupported (reporting `EINVAL`, `ENOSYS`, `ENOTSUP`, `EOPNOTSUPP`, or `EISDIR`), directory sync is gracefully skipped while atomic replacement and file-level `fsync` still apply. Genuine I/O, read-only, or permission errors (such as `EIO`, `EROFS`, `EPERM`, or `EBADF`) are never silently swallowed and raise `DirectorySyncError` (with the new file already visible).
+
+## Mode 2: Module-Level Vendoring (`py-zerokit-vendor`)
+
+`py-zerokit` ships a zero-dependency CLI (`py-zerokit-vendor` / `python3 -m py_zerokit.vendor`) that copies only the requested modules, license notices, and a deterministic `vendor.txt` manifest (SHA-256 per file) into your repository. `vendor.py` itself is never copied into downstream projects.
+
+### Sync selected modules
+
+```bash
+# Via uvx (no local install required)
+uvx --from "py-zerokit==0.1.0" py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock
+
+# Or from an installed environment
+python3 -m py_zerokit.vendor sync --dest ./scripts/_vendor --modules toml
+
+# Refresh an existing _vendor directory using modules listed in vendor.txt
+py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --refresh
+```
+
+### Verify vendored files (offline drift & integrity check)
+
+```bash
+py-zerokit-vendor check --dest ./src/my_pkg/_vendor
+```
+
+`check` verifies every SHA-256 entry in `vendor.txt`, flags missing files and unexpected files under `<dest>/py_zerokit/` (ignoring `__pycache__` / `.pyc`), and when run with the same `py-zerokit` version also verifies byte-for-byte agreement with the upstream module closure. Note that `vendor.txt` is intended for drift and integrity verification in CI/reviews, not as an independent cryptographic trust root against someone modifying both code and manifest in the same commit.
+
+### Importing vendored modules
+
+- **Inside a Python package** (`src/my_pkg/_vendor/py_zerokit/`):
+  ```python
+  from ._vendor.py_zerokit import atomic_io, file_lock, toml
+  ```
+  Remember to include non-`.py` metadata in `pyproject.toml`:
+  ```toml
+  [tool.setuptools.package-data]
+  "my_pkg._vendor" = ["vendor.txt"]
+  "my_pkg._vendor.py_zerokit" = ["LICENSE", "THIRD_PARTY_NOTICES", "py.typed"]
+  "my_pkg._vendor.py_zerokit._tomli" = ["LICENSE", "py.typed"]
+  ```
+
+- **Next to a standalone script** (`scripts/_vendor/py_zerokit/`):
+  ```python
+  from _vendor.py_zerokit import toml
+  ```
+  (If the script can also be imported as a package module, branch on `if __package__:`.) Avoid mutating `sys.path` or sharing symlinks across independently distributed script directories.
+
+## License
+
+MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) (for unmodified `tomli 2.4.1`, MIT License).
