@@ -5,27 +5,18 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from py_zerokit import atomic_io
 
 
-class TestAtomicIOWindowsBoundary(unittest.TestCase):
-    def test_windows_raises_not_implemented_without_side_effects(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "out.txt"
-            with mock.patch.object(atomic_io.os, "name", "nt"):
-                with self.assertRaises(NotImplementedError) as ctx1:
-                    atomic_io.atomic_write_bytes(target, b"hello")
-                self.assertIn("POSIX-only", str(ctx1.exception))
-                self.assertNotIn("v0.1.0", str(ctx1.exception))
-                with self.assertRaises(NotImplementedError) as ctx2:
-                    atomic_io.atomic_write_text(target, "hello")
-                self.assertIn("POSIX-only", str(ctx2.exception))
-                self.assertNotIn("v0.1.0", str(ctx2.exception))
-            self.assertFalse(target.exists())
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+def _make_win_permission_error(winerror: int | None, msg: str = "sharing violation") -> PermissionError:
+    exc = PermissionError(errno.EACCES, msg)
+    if winerror is not None:
+        exc.winerror = winerror  # type: ignore[attr-defined]
+    return exc
 
 
 @unittest.skipIf(os.name == "nt", "POSIX-only atomic_io tests")
@@ -166,6 +157,22 @@ class TestAtomicIOPosix(unittest.TestCase):
 
             self.assertGreaterEqual(calls, 4)
             self.assertEqual(target.read_bytes(), b"0123456789")
+
+    def test_posix_replace_never_retries_on_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "no_retry.bin"
+            target.write_bytes(b"orig")
+            replace_mock = mock.Mock(side_effect=_make_win_permission_error(32))
+            sleep_mock = mock.Mock()
+            with mock.patch.object(atomic_io.os, "replace", replace_mock):
+                with mock.patch.object(atomic_io.time, "sleep", sleep_mock):
+                    with self.assertRaises(PermissionError):
+                        atomic_io.atomic_write_bytes(target, b"new")
+            self.assertEqual(replace_mock.call_count, 1)
+            sleep_mock.assert_not_called()
+            self.assertEqual(target.read_bytes(), b"orig")
+            self.assertEqual([p.name for p in root.iterdir()], ["no_retry.bin"])
 
     def test_failure_before_replace_cleans_up_temp_and_preserves_old(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -331,6 +338,249 @@ class TestAtomicIOPosix(unittest.TestCase):
             with self.assertRaises(OSError) as fd_ctx:
                 os.fstat(dir_fds[0])
             self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+
+
+class TestAtomicIOWindowsMocked(unittest.TestCase):
+    def test_windows_skips_fchmod_and_dir_fsync_but_keeps_file_fsync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "state.json"
+            real_open = os.open
+            real_fsync = os.fsync
+            open_paths: list[str] = []
+            fsync_count = 0
+
+            def tracking_open(path: str, flags: int, *args: int) -> int:
+                open_paths.append(path)
+                return real_open(path, flags, *args)
+
+            def tracking_fsync(fd: int) -> None:
+                nonlocal fsync_count
+                fsync_count += 1
+                real_fsync(fd)
+
+            fchmod_mock = mock.Mock(side_effect=AssertionError("fchmod must not be called on Windows"))
+            with mock.patch.object(atomic_io.os, "name", "nt"):
+                with mock.patch.object(atomic_io.os, "open", side_effect=tracking_open):
+                    with mock.patch.object(atomic_io.os, "fsync", side_effect=tracking_fsync):
+                        with mock.patch.object(atomic_io.os, "fchmod", fchmod_mock, create=True):
+                            atomic_io.atomic_write_text(target, '{"win": true}\n')
+
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"win": true}\n')
+            self.assertEqual(len(open_paths), 1)
+            self.assertNotEqual(open_paths[0], str(root))
+            self.assertEqual(fsync_count, 1)
+            fchmod_mock.assert_not_called()
+
+    def test_windows_replace_retries_transient_sharing_violations_and_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "config.toml"
+            target.write_bytes(b"old")
+            real_replace = os.replace
+            attempts = 0
+            sleeps: list[float] = []
+
+            def flaky_replace(src: str, dst: str) -> None:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise _make_win_permission_error(32, "ERROR_SHARING_VIOLATION")
+                if attempts == 2:
+                    raise _make_win_permission_error(5, "ERROR_ACCESS_DENIED")
+                real_replace(src, dst)
+
+            with mock.patch.object(atomic_io.os, "name", "nt"):
+                with mock.patch.object(atomic_io.os, "replace", side_effect=flaky_replace):
+                    with mock.patch.object(atomic_io.time, "sleep", side_effect=sleeps.append):
+                        atomic_io.atomic_write_bytes(target, b"updated")
+
+            self.assertEqual(attempts, 3)
+            self.assertEqual(sleeps, [0.005, 0.010])
+            self.assertEqual(target.read_bytes(), b"updated")
+            self.assertEqual([p.name for p in root.iterdir()], ["config.toml"])
+
+            # Succeeds on the 7th (final) attempt after all 6 planned backoff sleeps (315 ms)
+            attempts = 0
+            sleeps.clear()
+
+            def succeed_on_final(src: str, dst: str) -> None:
+                nonlocal attempts
+                attempts += 1
+                if attempts <= len(atomic_io._WIN_REPLACE_RETRY_DELAYS):
+                    raise _make_win_permission_error(32)
+                real_replace(src, dst)
+
+            with mock.patch.object(atomic_io.os, "name", "nt"):
+                with mock.patch.object(atomic_io.os, "replace", side_effect=succeed_on_final):
+                    with mock.patch.object(atomic_io.time, "sleep", side_effect=sleeps.append):
+                        atomic_io.atomic_write_bytes(target, b"final-ok")
+
+            self.assertEqual(attempts, 7)
+            self.assertEqual(sleeps, list(atomic_io._WIN_REPLACE_RETRY_DELAYS))
+            self.assertAlmostEqual(sum(sleeps), 0.315, places=6)
+            self.assertEqual(target.read_bytes(), b"final-ok")
+            self.assertEqual([p.name for p in root.iterdir()], ["config.toml"])
+
+    def test_windows_replace_exhaustion_cleans_up_temp_and_propagates_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "locked.bin"
+            target.write_bytes(b"keep-me")
+            sleeps: list[float] = []
+            opened_fds: list[int] = []
+            real_open = os.open
+
+            def tracking_open(path: str, flags: int, *args: int) -> int:
+                fd = real_open(path, flags, *args)
+                opened_fds.append(fd)
+                return fd
+
+            replace_mock = mock.Mock(side_effect=_make_win_permission_error(32))
+            with mock.patch.object(atomic_io.os, "name", "nt"):
+                with mock.patch.object(atomic_io.os, "open", side_effect=tracking_open):
+                    with mock.patch.object(atomic_io.os, "replace", replace_mock):
+                        with mock.patch.object(atomic_io.time, "sleep", side_effect=sleeps.append):
+                            with self.assertRaises(PermissionError) as ctx:
+                                atomic_io.atomic_write_bytes(target, b"overwrite")
+
+            self.assertEqual(getattr(ctx.exception, "winerror", None), 32)
+            self.assertEqual(replace_mock.call_count, 7)
+            self.assertEqual(sleeps, list(atomic_io._WIN_REPLACE_RETRY_DELAYS))
+            self.assertEqual(target.read_bytes(), b"keep-me")
+            self.assertEqual([p.name for p in root.iterdir()], ["locked.bin"])
+            self.assertEqual(len(opened_fds), 1)
+            with self.assertRaises(OSError) as fd_ctx:
+                os.fstat(opened_fds[0])
+            self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+
+    def test_windows_replace_does_not_retry_other_permission_or_os_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "strict.bin"
+            target.write_bytes(b"orig")
+
+            for exc in (
+                _make_win_permission_error(19, "ERROR_WRITE_PROTECT"),
+                _make_win_permission_error(None, "no winerror"),
+                OSError(errno.EXDEV, "cross-device"),
+            ):
+                replace_mock = mock.Mock(side_effect=exc)
+                sleep_mock = mock.Mock()
+                with mock.patch.object(atomic_io.os, "name", "nt"):
+                    with mock.patch.object(atomic_io.os, "replace", replace_mock):
+                        with mock.patch.object(atomic_io.time, "sleep", sleep_mock):
+                            with self.assertRaises(type(exc)):
+                                atomic_io.atomic_write_bytes(target, b"new")
+                self.assertEqual(replace_mock.call_count, 1)
+                sleep_mock.assert_not_called()
+                self.assertEqual(target.read_bytes(), b"orig")
+                self.assertEqual([p.name for p in root.iterdir()], ["strict.bin"])
+
+    def test_windows_target_validation_rejects_junction_allows_cloud_placeholder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "doc.txt"
+
+            with mock.patch.object(atomic_io.os, "name", "nt"):
+                # NTFS junction rejected as UnsafeTargetError(ELOOP) without creating temp files
+                fake_junc = SimpleNamespace(
+                    st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0xA0000003
+                )
+                with mock.patch.object(atomic_io.os, "lstat", return_value=fake_junc):
+                    with self.assertRaises(atomic_io.UnsafeTargetError) as ctx:
+                        atomic_io.atomic_write_bytes(target, b"x")
+                self.assertEqual(ctx.exception.errno, errno.ELOOP)
+                self.assertEqual(list(root.iterdir()), [])
+
+                # OneDrive cloud placeholder regular file is allowed
+                target.write_bytes(b"old")
+                fake_cloud = SimpleNamespace(
+                    st_mode=stat.S_IFREG | 0o600, st_reparse_tag=0x9000001A
+                )
+                with mock.patch.object(atomic_io.os, "lstat", return_value=fake_cloud):
+                    atomic_io.atomic_write_bytes(target, b"new-cloud")
+                self.assertEqual(target.read_bytes(), b"new-cloud")
+
+                # Missing parent directory still raises FileNotFoundError
+                with self.assertRaises(FileNotFoundError):
+                    atomic_io.atomic_write_bytes(root / "no_such_dir" / "a.txt", b"x")
+
+
+@unittest.skipUnless(os.name == "nt", "Native Windows atomic_io tests")
+class TestAtomicIOWindowsNative(unittest.TestCase):
+    def test_native_windows_binary_exact_overwrite_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "exact.bin"
+            payload = b"line1\nline2\r\n\x1aend\x00\n"
+            atomic_io.atomic_write_bytes(target, payload)
+            self.assertEqual(target.read_bytes(), payload)
+
+            atomic_io.atomic_write_text(target, "hello\nworld\n")
+            self.assertEqual(target.read_bytes(), b"hello\nworld\n")
+            self.assertEqual([p.name for p in root.iterdir()], ["exact.bin"])
+
+            sub = root / "adir"
+            sub.mkdir()
+            with self.assertRaises(atomic_io.UnsafeTargetError) as ctx:
+                atomic_io.atomic_write_bytes(sub, b"x")
+            self.assertEqual(ctx.exception.errno, errno.EISDIR)
+
+            with self.assertRaises(FileNotFoundError):
+                atomic_io.atomic_write_bytes(root / "missing" / "f.bin", b"x")
+
+    def test_native_windows_junction_rejected_and_real_sharing_conflict_retries(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real_dir"
+            real_dir.mkdir()
+            junction = root / "dir_junction"
+            mk = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(real_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(mk.returncode, 0, msg=f"mklink /J failed: {mk.stdout!r} {mk.stderr!r}")
+
+            with self.assertRaises(atomic_io.UnsafeTargetError) as jctx:
+                atomic_io.atomic_write_bytes(junction, b"x")
+            self.assertEqual(jctx.exception.errno, errno.ELOOP)
+
+            # Real open handle on target triggers a Windows sharing conflict during os.replace;
+            # closing the handle after the first PermissionError verifies retry recovery.
+            target = root / "contended.bin"
+            target.write_bytes(b"before")
+            real_replace = os.replace
+            calls = 0
+            conflicts = 0
+            holder = open(target, "rb")
+            try:
+                def observe_replace(src: str, dst: str) -> None:
+                    nonlocal calls, conflicts
+                    calls += 1
+                    try:
+                        real_replace(src, dst)
+                    except PermissionError as exc:
+                        self.assertIn(getattr(exc, "winerror", None), (5, 32))
+                        conflicts += 1
+                        if not holder.closed:
+                            holder.close()
+                        raise
+
+                with mock.patch.object(atomic_io.os, "replace", side_effect=observe_replace):
+                    atomic_io.atomic_write_bytes(target, b"after")
+            finally:
+                if not holder.closed:
+                    holder.close()
+
+            self.assertGreaterEqual(conflicts, 1)
+            self.assertGreaterEqual(calls, 2)
+            self.assertEqual(target.read_bytes(), b"after")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["contended.bin", "dir_junction", "real_dir"])
 
 
 if __name__ == "__main__":

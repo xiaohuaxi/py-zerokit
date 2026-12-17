@@ -11,8 +11,8 @@
 | 模块 | 支持平台 | 简介 |
 | --- | --- | --- |
 | `py_zerokit.toml` | 全平台（Linux、macOS、Windows） | 在所有 Python 3.9+ 版本上行为一致的 TOML 1.1.0 解析器（导出 `loads`、`load`、`TOMLDecodeError`、`TOML_SPEC`），底层由原样收录的 `tomli 2.4.1` 驱动。 |
-| `py_zerokit.atomic_io` | POSIX（Windows 可正常导入，调用时抛出 `NotImplementedError`） | 崩溃安全的原子文件写入（`atomic_write_bytes`、`atomic_write_text`），默认私有权限 `0o600`、不受 `umask` 影响的 `fchmod`、兼容父目录符号链接、拒绝末级路径符号链接或非普通文件（`UnsafeTargetError`），并在替换后对父目录执行 `fsync`（失败时抛出 `DirectorySyncError`）。 |
-| `py_zerokit.file_lock` | POSIX（Windows 可正常导入，调用时抛出 `NotImplementedError`） | 基于 POSIX `flock` 的独占文件锁（`acquire`、`FileLock`、`fd_lock`），显式提供 `blocking` 关键字参数、非 `OSError` 子类的 `LockBusyError`、通过 `O_NOFOLLOW` 及普通文件/UID 校验防不安全锁文件（`UnsafeLockFileError`），且释放锁时永不删除锁文件。 |
+| `py_zerokit.atomic_io` | 全平台（Linux、macOS、Windows） | 崩溃安全的原子文件写入（`atomic_write_bytes`、`atomic_write_text`）；POSIX 下默认私有权限 `0o600`、提供不受 `umask` 影响的 `fchmod` 与父目录 `fsync`（失败抛出 `DirectorySyncError`）；Windows 下以 `O_BINARY` 写入（访问控制依赖父目录 NTFS ACL）并对瞬态 `os.replace` 共享冲突（`winerror` 5/32）做有界短退避重试；拒绝末级符号链接/NTFS 联接点或非普通文件（`UnsafeTargetError`）。 |
+| `py_zerokit.file_lock` | 全平台（Linux、macOS、Windows） | 跨进程文件锁（`acquire`、`FileLock`、`fd_lock`），POSIX 使用 `flock`，Windows 使用 Win32 `LockFileEx`/`UnlockFileEx`（锁定高偏移 `0x7FFFFFFF` 1 字节哨兵，不阻塞其他进程读取锁文件头部），支持显式 `blocking`、可选 `shared` 与 `timeout`、非 `OSError` 子类的 `LockBusyError`、符号链接/联接点/非普通文件校验（`UnsafeLockFileError`），且释放锁时永不删除锁文件。 |
 
 ## 方式一：标准 `pip install`
 
@@ -32,9 +32,9 @@ with file_lock.acquire("/tmp/state.lock", blocking=True) as lock:
 
 > **关于 `TOMLDecodeError` 的说明**：请始终捕获 `py_zerokit.toml.TOMLDecodeError`（或其基类 `ValueError`）。为了避免 Python 3.9+ 不同版本之间出现 TOML 1.0 与 1.1 行为分歧，`py_zerokit.toml` 在所有 Python 版本上均使用内置的 `tomli 2.4.1`，因此 `py_zerokit.toml.TOMLDecodeError` 与标准库 `tomllib.TOMLDecodeError` 并非同一个异常类。
 
-> **关于 `atomic_io` 目录 `fsync` 持久性的说明**：在执行 `os.replace()` 之后，`atomic_io` 会对父目录调用 `fsync` 以保障崩溃持久性。如果所在文件系统或平台不支持目录级 `fsync`（返回 `EINVAL`、`ENOSYS`、`ENOTSUP`、`EOPNOTSUPP` 或 `EISDIR`），目录同步会被安全跳过，原子替换与文件级 `fsync` 仍照常生效。对于真实的 I/O、只读文件系统或权限错误（如 `EIO`、`EROFS`、`EPERM` 或 `EBADF`），绝不会静默吞掉，而是抛出 `DirectorySyncError`（此时新文件已可见）。
+> **关于 `atomic_io` 持久性与 Windows 行为的说明**：在 POSIX 上，执行 `os.replace()` 之后，`atomic_io` 会对父目录调用 `fsync` 以保障崩溃持久性。如果所在文件系统或平台不支持目录级 `fsync`（返回 `EINVAL`、`ENOSYS`、`ENOTSUP`、`EOPNOTSUPP` 或 `EISDIR`），目录同步会被安全跳过，原子替换与文件级 `fsync` 仍照常生效。对于真实的 I/O、只读文件系统或权限错误（如 `EIO`、`EROFS`、`EPERM` 或 `EBADF`），绝不会静默吞掉，而是抛出 `DirectorySyncError`（此时新文件已可见）。在 Windows 上，`atomic_io` 以 `O_BINARY` 二进制模式写入、保留文件级 `fsync`、跳过 POSIX 专属的 `fchmod` 与目录 fd `fsync`（访问控制依赖父目录 NTFS ACL，不以 POSIX `mode` 保证私有权限），并在 `os.replace()` 遇到杀软/索引器导致的瞬态 `PermissionError`（`winerror` 5/32）时执行有界短指数退避重试（最多 6 次，计划休眠退避时间合计 315 ms，不含系统调用与调度耗时）。
 
-> **关于 `FileLock` 构造与重入的说明**：`FileLock` 仅作为返回句柄类型导出供类型注解使用，`acquire()` 是唯一受支持的获取入口；`FileLock` 构造器签名属于私有实现，不保证跨版本兼容。对同一 `FileLock` 实例嵌套执行 `with lock:` 会抛出 `RuntimeError`，且不会提前释放外层持有的锁。
+> **关于 `FileLock` 构造、重入与 Windows 契约的说明**：`FileLock` 仅作为返回句柄类型导出供类型注解使用，`acquire()` 是唯一受支持的获取入口；`FileLock` 构造器签名属于私有实现，不保证跨版本兼容。对同一 `FileLock` 实例嵌套执行 `with lock:`，或在已由 `acquire()` 或外层 `fd_lock()` 持锁的同一文件描述符上嵌套调用 `fd_lock()`，均会抛出 `RuntimeError` 且不会提前释放外层持有的锁。`mode` 权限控制仅适用于 POSIX（Windows 保留参数校验但固定以 `0o600` 创建文件，访问控制依赖父目录 NTFS ACL）。在 Windows 上，`LockFileEx` 锁定偏移 `0x7FFFFFFF` 处的 1 字节哨兵（规避 `msvcrt.locking` 缺陷且不阻塞读取锁文件头部），`fd_lock()` 仅支持普通同步常规文件描述符（不支持 `FILE_FLAG_OVERLAPPED` 异步句柄），且不支持对目录句柄加锁——如需目录级互斥，请由上层改锁常规 sidecar 锁文件。
 
 ## 方式二：按模块 Vendoring（`py-zerokit-vendor`）
 

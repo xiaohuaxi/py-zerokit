@@ -669,17 +669,16 @@ class TestVendorCLI(unittest.TestCase):
 
             type_a_script = textwrap.dedent(
                 """
-                import os, pathlib, sys
+                import pathlib, sys
                 from mypkg._vendor.py_zerokit import atomic_io, file_lock, toml
 
                 assert "py_zerokit" not in sys.modules
                 assert toml.loads("v = {k = 1,}") == {"v": {"k": 1}}
-                if os.name != "nt":
-                    out = pathlib.Path(sys.argv[1]) / "a.txt"
-                    atomic_io.atomic_write_text(out, "ok")
-                    assert out.read_text(encoding="utf-8") == "ok"
-                    with file_lock.acquire(pathlib.Path(sys.argv[1]) / "a.lock", blocking=True):
-                        pass
+                out = pathlib.Path(sys.argv[1]) / "a.txt"
+                atomic_io.atomic_write_text(out, "ok")
+                assert out.read_text(encoding="utf-8") == "ok"
+                with file_lock.acquire(pathlib.Path(sys.argv[1]) / "a.lock", blocking=True):
+                    pass
                 """
             )
             env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}

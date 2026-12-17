@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `py_zerokit.file_lock`: added native Windows cross-process file locking via `ctypes` `kernel32.LockFileEx` / `UnlockFileEx` using a 1-byte high-offset sentinel (`0x7FFFFFFF`) so mandatory locks do not block reading lock-file headers, with `use_last_error=True`, `ERROR_LOCK_VIOLATION` / `ERROR_IO_PENDING` handling, symlink/junction/directory rejection, POSIX-only `mode` semantics (Windows always opens with `0o600` and relies on parent NTFS ACLs), synchronous-fd scope for `fd_lock()`, nested same-fd `fd_lock()` rejection (`RuntimeError`), and optional keyword-only `shared` and `timeout` parameters on `acquire()` and `fd_lock()` (POSIX `flock` defaults unchanged).
+- `py_zerokit.atomic_io`: added native Windows support with `O_BINARY` writes, file-level `fsync` (skipping POSIX-only `fchmod` and directory-fd `fsync`; access control relies on parent NTFS ACLs), symlink/junction rejection, and bounded exponential-backoff retries (up to 6 retries, 315 ms total planned sleep backoff, excluding syscall/scheduling time) for transient `os.replace()` `PermissionError` (`winerror` 5 / 32) sharing violations (POSIX path remains zero-retry).
+
 ## [0.2.0] - 2026-12-14
 
 ### Changed
