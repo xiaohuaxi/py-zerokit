@@ -13,7 +13,7 @@ Zero-dependency Python 3.9+ stdlib primitives (dual-mode: `pip install` or modul
 | `py_zerokit.toml` | All (Linux, macOS, Windows) | Consistent TOML 1.1.0 parser (`loads`, `load`, `TOMLDecodeError`, `TOML_SPEC`) backed by unmodified `tomli 2.4.1` across all Python 3.9+ versions. |
 | `py_zerokit.atomic_io` | All (Linux, macOS, Windows) | Crash-safe atomic file writes (`atomic_write_bytes`, `atomic_write_text`) and bounded-retry `replace_file` with POSIX private `0o600` default, `umask`-independent `fchmod`, optional parent-dir `fsync` (`dir_sync=True`, `DirectorySyncError`), short-write `EIO` guard, Windows binary-mode writes (parent NTFS ACL permissions) & bounded `os.replace` retry on transient sharing conflicts (`winerror` 5/32), and final-component symlink/junction/non-regular rejection (`UnsafeTargetError`). |
 | `py_zerokit.file_lock` | All (Linux, macOS, Windows) | Process file locks (`acquire`, `FileLock`, `fd_lock`) backed by POSIX `flock` or Win32 `LockFileEx`/`UnlockFileEx` (high-offset `0x7FFFFFFF` 1-byte sentinel so lock-file headers remain readable), with explicit `blocking`, optional `shared` and `timeout`, non-`OSError` `LockBusyError`, symlink/junction/non-regular rejection (`UnsafeLockFileError`), and never unlinking lock files. |
-| `py_zerokit.private_fs` *(unreleased on `main`)* | All (Linux, macOS, Windows) | Private filesystem primitives (`is_reparse_link`, `is_owned_by_current_user`, `is_private_path`, `chmod_private`, `verify_private_dir`, `mkdir_private`, `create_private_exclusive_fd`, `atomic_write_private_bytes`, `atomic_write_private_text`, re-exporting `UnsafeTargetError` and `DirectorySyncError`) enforcing POSIX `0o600`/`0o700` + `O_NOFOLLOW` or Windows `FILE_PERSISTENT_ACLS` + strict `TokenUser` ownership + protected NTFS DACLs (`SE_DACL_PROTECTED`). |
+| `py_zerokit.private_fs` | All (Linux, macOS, Windows) | Private filesystem primitives (`is_reparse_link`, `is_owned_by_current_user`, `is_private_path`, `chmod_private`, `verify_private_dir`, `mkdir_private`, `create_private_exclusive_fd`, `atomic_write_private_bytes`, `atomic_write_private_text`, re-exporting `UnsafeTargetError` and `DirectorySyncError`) enforcing POSIX `0o600`/`0o700` + `O_NOFOLLOW` or Windows `FILE_PERSISTENT_ACLS` + strict `TokenUser` ownership + protected NTFS DACLs (`SE_DACL_PROTECTED`). |
 
 ## Mode 1: Standard `pip install`
 
@@ -22,25 +22,13 @@ pip install py-zerokit
 ```
 
 ```python
-from py_zerokit import atomic_io, file_lock, toml
+from py_zerokit import atomic_io, file_lock, private_fs, toml
 
 cfg = toml.loads('title = "demo"\nitems = {a = 1, b = 2,}\n')
 atomic_io.atomic_write_text("/tmp/state.json", "{}\n", mode=0o600)
 
 with file_lock.acquire("/tmp/state.lock", blocking=True) as lock:
     ...
-```
-
-### Using unreleased `main` modules (`private_fs`)
-
-`py_zerokit.private_fs` is currently on `main` (not yet included in PyPI `0.2.0`). Install from a `main` checkout first:
-
-```bash
-python3 -m pip install -e .
-```
-
-```python
-from py_zerokit import private_fs
 
 private_fs.mkdir_private("/tmp/my-app-secrets")
 private_fs.atomic_write_private_text("/tmp/my-app-secrets/token.json", "{}\n")
@@ -61,11 +49,11 @@ private_fs.atomic_write_private_text("/tmp/my-app-secrets/token.json", "{}\n")
 ### Sync selected modules
 
 ```bash
-# Via uvx for released v0.2.0 (no local install required)
-uvx --from "py-zerokit==0.2.0" py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock
+# Via uvx (no local install required)
+uvx --from "py-zerokit==0.3.0" py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock,private_fs
 
-# Or from a main checkout after `python3 -m pip install -e .` (or with PYTHONPATH=src)
-python3 -m py_zerokit.vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock,private_fs
+# Or in an installed environment
+python3 -m py_zerokit.vendor sync --dest ./scripts/_vendor --modules toml
 
 # Refresh an existing _vendor directory using modules listed in vendor.txt
 py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --refresh
@@ -83,7 +71,7 @@ py-zerokit-vendor check --dest ./src/my_pkg/_vendor
 
 - **Inside a Python package** (`src/my_pkg/_vendor/py_zerokit/`):
   ```python
-  from ._vendor.py_zerokit import atomic_io, file_lock, toml
+  from ._vendor.py_zerokit import atomic_io, file_lock, private_fs, toml
   ```
   Remember to include non-`.py` metadata in `pyproject.toml`:
   ```toml

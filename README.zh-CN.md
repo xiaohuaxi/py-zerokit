@@ -13,7 +13,7 @@
 | `py_zerokit.toml` | 全平台（Linux、macOS、Windows） | 在所有 Python 3.9+ 版本上行为一致的 TOML 1.1.0 解析器（导出 `loads`、`load`、`TOMLDecodeError`、`TOML_SPEC`），底层由原样收录的 `tomli 2.4.1` 驱动。 |
 | `py_zerokit.atomic_io` | 全平台（Linux、macOS、Windows） | 崩溃安全的原子文件写入（`atomic_write_bytes`、`atomic_write_text`）与有界重试替换（`replace_file`）；POSIX 下默认私有权限 `0o600`、提供不受 `umask` 影响的 `fchmod`、可选父目录 `fsync`（`dir_sync=True`，失败抛出 `DirectorySyncError`）与短写 `EIO` 保护；Windows 下以 `O_BINARY` 写入（访问控制依赖父目录 NTFS ACL）并对瞬态 `os.replace` 共享冲突（`winerror` 5/32）做有界短退避重试；拒绝末级符号链接/NTFS 联接点或非普通文件（`UnsafeTargetError`）。 |
 | `py_zerokit.file_lock` | 全平台（Linux、macOS、Windows） | 跨进程文件锁（`acquire`、`FileLock`、`fd_lock`），POSIX 使用 `flock`，Windows 使用 Win32 `LockFileEx`/`UnlockFileEx`（锁定高偏移 `0x7FFFFFFF` 1 字节哨兵，不阻塞其他进程读取锁文件头部），支持显式 `blocking`、可选 `shared` 与 `timeout`、非 `OSError` 子类的 `LockBusyError`、符号链接/联接点/非普通文件校验（`UnsafeLockFileError`），且释放锁时永不删除锁文件。 |
-| `py_zerokit.private_fs`（`main` 未发布） | 全平台（Linux、macOS、Windows） | 私有文件系统原语（`is_reparse_link`、`is_owned_by_current_user`、`is_private_path`、`chmod_private`、`verify_private_dir`、`mkdir_private`、`create_private_exclusive_fd`、`atomic_write_private_bytes`、`atomic_write_private_text`，重导出 `UnsafeTargetError` 与 `DirectorySyncError`），在 POSIX 强制 `0o600`/`0o700` 与 `O_NOFOLLOW`，在 Windows 强制 `FILE_PERSISTENT_ACLS`、严格 `TokenUser` 属主与受保护 NTFS DACL（`SE_DACL_PROTECTED`）。 |
+| `py_zerokit.private_fs` | 全平台（Linux、macOS、Windows） | 私有文件系统原语（`is_reparse_link`、`is_owned_by_current_user`、`is_private_path`、`chmod_private`、`verify_private_dir`、`mkdir_private`、`create_private_exclusive_fd`、`atomic_write_private_bytes`、`atomic_write_private_text`，重导出 `UnsafeTargetError` 与 `DirectorySyncError`），在 POSIX 强制 `0o600`/`0o700` 与 `O_NOFOLLOW`，在 Windows 强制 `FILE_PERSISTENT_ACLS`、严格 `TokenUser` 属主与受保护 NTFS DACL（`SE_DACL_PROTECTED`）。 |
 
 ## 方式一：标准 `pip install`
 
@@ -22,25 +22,13 @@ pip install py-zerokit
 ```
 
 ```python
-from py_zerokit import atomic_io, file_lock, toml
+from py_zerokit import atomic_io, file_lock, private_fs, toml
 
 cfg = toml.loads('title = "demo"\nitems = {a = 1, b = 2,}\n')
 atomic_io.atomic_write_text("/tmp/state.json", "{}\n", mode=0o600)
 
 with file_lock.acquire("/tmp/state.lock", blocking=True) as lock:
     ...
-```
-
-### 使用 `main` 分支未发布模块（`private_fs`）
-
-`py_zerokit.private_fs` 当前位于 `main` 分支（尚未包含在 PyPI `0.2.0` 中）。请先从 `main` 源码检出安装：
-
-```bash
-python3 -m pip install -e .
-```
-
-```python
-from py_zerokit import private_fs
 
 private_fs.mkdir_private("/tmp/my-app-secrets")
 private_fs.atomic_write_private_text("/tmp/my-app-secrets/token.json", "{}\n")
@@ -61,11 +49,11 @@ private_fs.atomic_write_private_text("/tmp/my-app-secrets/token.json", "{}\n")
 ### 同步所选模块
 
 ```bash
-# 通过 uvx 同步已发布的 v0.2.0 模块（无需本地安装）
-uvx --from "py-zerokit==0.2.0" py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock
+# 通过 uvx 直接运行（无需本地安装）
+uvx --from "py-zerokit==0.3.0" py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock,private_fs
 
-# 或从 main 源码检出先执行 `python3 -m pip install -e .`（或设置 PYTHONPATH=src）后调用
-python3 -m py_zerokit.vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock,private_fs
+# 或在已安装环境中调用
+python3 -m py_zerokit.vendor sync --dest ./scripts/_vendor --modules toml
 
 # 根据现有 vendor.txt 中的模块列表刷新 _vendor 目录
 py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --refresh
@@ -83,7 +71,7 @@ py-zerokit-vendor check --dest ./src/my_pkg/_vendor
 
 - **在 Python 包内部使用**（`src/my_pkg/_vendor/py_zerokit/`）：
   ```python
-  from ._vendor.py_zerokit import atomic_io, file_lock, toml
+  from ._vendor.py_zerokit import atomic_io, file_lock, private_fs, toml
   ```
   请在 `pyproject.toml` 中一并打包非 `.py` 元数据文件：
   ```toml
