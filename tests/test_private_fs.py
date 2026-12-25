@@ -48,6 +48,7 @@ def _pack_ace_bytes(
 def _make_fake_win32_api(
     *,
     user_sid: str = "S-1-5-21-100-200-1001",
+    token_owner_sid: Optional[str] = None,
     path_specs: Optional[dict[str, dict[str, Any]]] = None,
     default_persistent_acls: bool = True,
     new_file_persistent_acls: Optional[bool] = None,
@@ -57,6 +58,11 @@ def _make_fake_win32_api(
     get_token_info_first_needed: Optional[int] = None,
     get_token_info_second_err: int = 0,
     token_user_sid_null: bool = False,
+    get_token_owner_first_ok: bool = False,
+    get_token_owner_first_err: Optional[int] = None,
+    get_token_owner_first_needed: Optional[int] = None,
+    get_token_owner_second_err: int = 0,
+    token_owner_sid_null: bool = False,
     convert_sid_fail_for: Optional[set[str]] = None,
     convert_sid_returns_null: bool = False,
     convert_sddl_err: int = 0,
@@ -76,6 +82,9 @@ def _make_fake_win32_api(
 
     class _TOKEN_USER(ctypes.Structure):
         _fields_ = [("User", _SID_AND_ATTRIBUTES)]
+
+    class _TOKEN_OWNER(ctypes.Structure):
+        _fields_ = [("Owner", ctypes.c_void_p)]
 
     class _SECURITY_ATTRIBUTES(ctypes.Structure):
         _fields_ = [
@@ -190,25 +199,50 @@ def _make_fake_win32_api(
         return 1
 
     def get_token_information(
-        _token: Any, _info_class: int, buf: Any, buf_len: int, needed_ptr: Any
+        _token: Any, info_class: int, buf: Any, buf_len: int, needed_ptr: Any
     ) -> int:
-        struct_size = ctypes.sizeof(_TOKEN_USER)
+        if info_class == private_fs._TOKEN_USER_CLASS:
+            struct_size = ctypes.sizeof(_TOKEN_USER)
+            first_ok = get_token_info_first_ok
+            first_err = get_token_info_first_err
+            first_needed = get_token_info_first_needed
+            second_err = get_token_info_second_err
+            sid_null = token_user_sid_null
+            target_sid = user_sid
+        elif info_class == private_fs._TOKEN_OWNER_CLASS:
+            struct_size = ctypes.sizeof(_TOKEN_OWNER)
+            first_ok = get_token_owner_first_ok
+            first_err = get_token_owner_first_err
+            first_needed = get_token_owner_first_needed
+            second_err = get_token_owner_second_err
+            sid_null = token_owner_sid_null
+            target_sid = user_sid if token_owner_sid is None else token_owner_sid
+        else:
+            raise AssertionError(f"Unexpected TOKEN_INFORMATION_CLASS: {info_class}")
+
         if buf is None:
-            if get_token_info_first_needed is not None:
-                needed_ptr._obj.value = get_token_info_first_needed
+            if first_needed is not None:
+                needed_ptr._obj.value = first_needed
             else:
                 needed_ptr._obj.value = struct_size
-            if get_token_info_first_err is not None:
-                state["last_error"] = get_token_info_first_err
+            if first_err is not None:
+                state["last_error"] = first_err
             else:
                 state["last_error"] = private_fs._ERROR_INSUFFICIENT_BUFFER
-            return 1 if get_token_info_first_ok else 0
-        if get_token_info_second_err:
-            state["last_error"] = get_token_info_second_err
+            return 1 if first_ok else 0
+        if second_err:
+            state["last_error"] = second_err
             return 0
-        tu = _TOKEN_USER.from_buffer(buf)
-        tu.User.Sid = None if token_user_sid_null else alloc_sid_buf(user_sid)
-        tu.User.Attributes = 0
+        if buf_len < struct_size:
+            state["last_error"] = private_fs._ERROR_INSUFFICIENT_BUFFER
+            return 0
+        if info_class == private_fs._TOKEN_USER_CLASS:
+            tu = _TOKEN_USER.from_buffer(buf)
+            tu.User.Sid = None if sid_null else alloc_sid_buf(target_sid)
+            tu.User.Attributes = 0
+        else:
+            to = _TOKEN_OWNER.from_buffer(buf)
+            to.Owner = None if sid_null else alloc_sid_buf(target_sid)
         needed_ptr._obj.value = struct_size
         return 1
 
@@ -543,6 +577,7 @@ def _make_fake_win32_api(
 
     api = private_fs._Win32SecurityApi(
         token_user_cls=_TOKEN_USER,
+        token_owner_cls=_TOKEN_OWNER,
         security_attributes_cls=_SECURITY_ATTRIBUTES,
         acl_size_info_cls=_ACL_SIZE_INFORMATION,
         file_attr_tag_info_cls=_FILE_ATTRIBUTE_TAG_INFO,
@@ -1624,6 +1659,9 @@ class TestPrivateFsWindowsMocked(unittest.TestCase):
 
             tu_cls = api1.token_user_cls
             self.assertEqual(ctypes.sizeof(tu_cls), 2 * ptr_size)
+            to_cls = api1.token_owner_cls
+            self.assertEqual(ctypes.sizeof(to_cls), ptr_size)
+            self.assertEqual(to_cls.Owner.offset, 0)
             self.assertEqual(ctypes.sizeof(api1.acl_size_info_cls), 12)
             self.assertEqual(ctypes.sizeof(api1.file_attr_tag_info_cls), 8)
 
@@ -1726,7 +1764,7 @@ class TestPrivateFsWindowsMocked(unittest.TestCase):
         api, state = _make_fake_win32_api(user_sid=user_sid, path_specs=specs)
         with _patch_win32_env(api):
             self.assertTrue(private_fs.is_owned_by_current_user(r"C:\ok.txt"))
-            # Strictly rejects Administrators group ownership (TokenOwner is NOT accepted)
+            # Under non-elevated default (TokenOwner == TokenUser), rejects Administrators group ownership
             self.assertFalse(private_fs.is_owned_by_current_user(r"C:\ba_owned.txt"))
             self.assertFalse(private_fs.is_owned_by_current_user(r"C:\other_user.txt"))
             self.assertFalse(private_fs.is_owned_by_current_user(r"C:\junc"))
@@ -1747,9 +1785,17 @@ class TestPrivateFsWindowsMocked(unittest.TestCase):
             {"get_token_info_first_ok": True},
             {"get_token_info_first_err": 5},
             {"get_token_info_first_needed": 0},
+            {"get_token_info_first_needed": 1},
             {"get_token_info_second_err": 87},
             {"token_user_sid_null": True},
+            {"get_token_owner_first_ok": True},
+            {"get_token_owner_first_err": 5},
+            {"get_token_owner_first_needed": 0},
+            {"get_token_owner_first_needed": 1},
+            {"get_token_owner_second_err": 87},
+            {"token_owner_sid_null": True},
             {"convert_sid_fail_for": {user_sid}},
+            {"token_owner_sid": "S-1-5-32-544", "convert_sid_fail_for": {"S-1-5-32-544"}},
             {"convert_sid_returns_null": True},
             {"get_file_info_fail": True},
         ):
@@ -1760,6 +1806,241 @@ class TestPrivateFsWindowsMocked(unittest.TestCase):
                 self.assertFalse(private_fs.is_owned_by_current_user(r"C:\ok.txt"), msg=str(bad_kwargs))
             self.assertEqual(bad_state["open_handles"], {}, msg=str(bad_kwargs))
             self.assertEqual(bad_state["live_allocs"], {}, msg=str(bad_kwargs))
+
+    def test_windows_token_owner_elevation_boundaries_and_creation_sddl(self) -> None:
+        user_sid = "S-1-5-21-100-200-1001"
+        foreign_sid = "S-1-5-21-9-9-9-1002"
+        users_group_sid = "S-1-5-32-545"
+        ba_sid = "S-1-5-32-544"
+        sy_sid = "S-1-5-18"
+        good_file_aces = [(0, 0, user_sid), (0, 0, sy_sid), (0, 0, ba_sid)]
+        good_dir_aces = [(0, 3, user_sid), (0, 3, sy_sid), (0, 3, ba_sid)]
+
+        def make_specs() -> dict[str, dict[str, Any]]:
+            return {
+                r"C:\user_file.txt": {
+                    "owner": user_sid,
+                    "attrs": private_fs._FILE_ATTRIBUTE_NORMAL,
+                    "aces": good_file_aces,
+                },
+                r"C:\user_dir": {
+                    "owner": user_sid,
+                    "attrs": private_fs._FILE_ATTRIBUTE_DIRECTORY,
+                    "aces": good_dir_aces,
+                },
+                r"C:\ba_file.txt": {
+                    "owner": ba_sid,
+                    "attrs": private_fs._FILE_ATTRIBUTE_NORMAL,
+                    "aces": good_file_aces,
+                },
+                r"C:\ba_dir": {
+                    "owner": ba_sid,
+                    "attrs": private_fs._FILE_ATTRIBUTE_DIRECTORY,
+                    "aces": good_dir_aces,
+                },
+                r"C:\sy_file.txt": {
+                    "owner": sy_sid,
+                    "attrs": private_fs._FILE_ATTRIBUTE_NORMAL,
+                    "aces": good_file_aces,
+                },
+                r"C:\sy_dir": {
+                    "owner": sy_sid,
+                    "attrs": private_fs._FILE_ATTRIBUTE_DIRECTORY,
+                    "aces": good_dir_aces,
+                },
+                r"C:\foreign_file.txt": {
+                    "owner": foreign_sid,
+                    "attrs": private_fs._FILE_ATTRIBUTE_NORMAL,
+                    "aces": good_file_aces,
+                },
+                r"C:\foreign_dir": {
+                    "owner": foreign_sid,
+                    "attrs": private_fs._FILE_ATTRIBUTE_DIRECTORY,
+                    "aces": good_dir_aces,
+                },
+                r"C:\users_grp_file.txt": {
+                    "owner": users_group_sid,
+                    "attrs": private_fs._FILE_ATTRIBUTE_NORMAL,
+                    "aces": good_file_aces,
+                },
+                r"C:\users_grp_dir": {
+                    "owner": users_group_sid,
+                    "attrs": private_fs._FILE_ATTRIBUTE_DIRECTORY,
+                    "aces": good_dir_aces,
+                },
+            }
+
+        # 1. Non-elevated (TokenOwner == TokenUser): strictly rejects BUILTIN\Administrators
+        ne_api, ne_state = _make_fake_win32_api(
+            user_sid=user_sid, token_owner_sid=user_sid, path_specs=make_specs()
+        )
+        with _patch_win32_env(ne_api):
+            self.assertTrue(private_fs.is_owned_by_current_user(r"C:\user_file.txt"))
+            self.assertTrue(private_fs.is_private_path(r"C:\user_file.txt"))
+            private_fs.verify_private_dir(r"C:\user_dir")
+            private_fs.chmod_private(r"C:\user_file.txt")
+
+            for rejected_file, rejected_dir in (
+                (r"C:\ba_file.txt", r"C:\ba_dir"),
+                (r"C:\sy_file.txt", r"C:\sy_dir"),
+                (r"C:\foreign_file.txt", r"C:\foreign_dir"),
+            ):
+                self.assertFalse(private_fs.is_owned_by_current_user(rejected_file), msg=rejected_file)
+                self.assertFalse(private_fs.is_private_path(rejected_file), msg=rejected_file)
+                with self.assertRaises(private_fs.UnsafeTargetError) as ctx_v:
+                    private_fs.verify_private_dir(rejected_dir)
+                self.assertEqual(ctx_v.exception.errno, errno.EPERM, msg=rejected_dir)
+                with self.assertRaises(private_fs.UnsafeTargetError) as ctx_c:
+                    private_fs.chmod_private(rejected_file)
+                self.assertEqual(ctx_c.exception.errno, errno.EPERM, msg=rejected_file)
+        self.assertEqual(ne_state["open_handles"], {})
+        self.assertEqual(ne_state["live_allocs"], {})
+
+        # 2. Elevated administrator (TokenOwner == BUILTIN\Administrators):
+        #    accepts TokenUser and BUILTIN\Administrators, still rejects foreign user & LOCAL SYSTEM
+        admin_api, admin_state = _make_fake_win32_api(
+            user_sid=user_sid, token_owner_sid=ba_sid, path_specs=make_specs()
+        )
+        with _patch_win32_env(admin_api):
+            for ok_file, ok_dir in (
+                (r"C:\user_file.txt", r"C:\user_dir"),
+                (r"C:\ba_file.txt", r"C:\ba_dir"),
+            ):
+                self.assertTrue(private_fs.is_owned_by_current_user(ok_file), msg=ok_file)
+                self.assertTrue(private_fs.is_private_path(ok_file), msg=ok_file)
+                private_fs.verify_private_dir(ok_dir)
+                private_fs.chmod_private(ok_dir)
+
+            # chmod_private still applies protected DACL for TokenUser and does not rewrite owner
+            self.assertEqual(len(admin_state["set_security_calls"]), 2)
+            for call in admin_state["set_security_calls"]:
+                self.assertEqual(call["sddl"], private_fs._win32_private_sddl(user_sid, is_dir=True))
+                self.assertIsNone(call["owner"])
+
+            for rejected_file, rejected_dir in (
+                (r"C:\foreign_file.txt", r"C:\foreign_dir"),
+                (r"C:\sy_file.txt", r"C:\sy_dir"),
+            ):
+                self.assertFalse(private_fs.is_owned_by_current_user(rejected_file), msg=rejected_file)
+                self.assertFalse(private_fs.is_private_path(rejected_file), msg=rejected_file)
+                with self.assertRaises(private_fs.UnsafeTargetError) as ctx_v:
+                    private_fs.verify_private_dir(rejected_dir)
+                self.assertEqual(ctx_v.exception.errno, errno.EPERM, msg=rejected_dir)
+                with self.assertRaises(private_fs.UnsafeTargetError) as ctx_c:
+                    private_fs.chmod_private(rejected_file)
+                self.assertEqual(ctx_c.exception.errno, errno.EPERM, msg=rejected_file)
+
+            # Newly created private dirs/files under elevated admin still carry explicit O:<user_sid>
+            # (construct paths with os.path.join while os.name is patched to "nt")
+            with tempfile.TemporaryDirectory() as tmp:
+                priv_sub = os.path.join(tmp, "elev_priv_dir")
+                private_fs.mkdir_private(priv_sub)
+                self.assertEqual(
+                    admin_state["create_dir_calls"][-1]["sddl"],
+                    private_fs._win32_private_sddl(user_sid, is_dir=True),
+                )
+                priv_f = os.path.join(priv_sub, "secret.bin")
+                fd = private_fs.create_private_exclusive_fd(priv_f)
+                os.close(fd)
+                new_calls = [
+                    c
+                    for c in admin_state["create_file_calls"]
+                    if c["disposition"] == private_fs._CREATE_NEW
+                ]
+                self.assertEqual(len(new_calls), 1)
+                self.assertEqual(
+                    new_calls[-1]["sa"]["sddl"],
+                    private_fs._win32_private_sddl(user_sid, is_dir=False),
+                )
+                before_atomic_new_calls = len(new_calls)
+                atom_f = os.path.join(priv_sub, "atomic.bin")
+                private_fs.atomic_write_private_bytes(atom_f, b"elevated-secret")
+                new_calls = [
+                    c
+                    for c in admin_state["create_file_calls"]
+                    if c["disposition"] == private_fs._CREATE_NEW
+                ]
+                self.assertEqual(len(new_calls), before_atomic_new_calls + 1)
+                self.assertEqual(
+                    new_calls[-1]["sa"]["sddl"],
+                    private_fs._win32_private_sddl(user_sid, is_dir=False),
+                )
+        self.assertEqual(admin_state["open_handles"], {})
+        self.assertEqual(admin_state["live_allocs"], {})
+
+        # 3. Elevated LOCAL SYSTEM (TokenOwner == S-1-5-18): accepts TokenUser and LOCAL SYSTEM only
+        sys_api, sys_state = _make_fake_win32_api(
+            user_sid=user_sid, token_owner_sid=sy_sid, path_specs=make_specs()
+        )
+        with _patch_win32_env(sys_api):
+            for ok_file, ok_dir in (
+                (r"C:\user_file.txt", r"C:\user_dir"),
+                (r"C:\sy_file.txt", r"C:\sy_dir"),
+            ):
+                self.assertTrue(private_fs.is_owned_by_current_user(ok_file), msg=ok_file)
+                self.assertTrue(private_fs.is_private_path(ok_file), msg=ok_file)
+                private_fs.verify_private_dir(ok_dir)
+                private_fs.chmod_private(ok_file)
+
+            for rejected_file, rejected_dir in (
+                (r"C:\ba_file.txt", r"C:\ba_dir"),
+                (r"C:\foreign_file.txt", r"C:\foreign_dir"),
+            ):
+                self.assertFalse(private_fs.is_owned_by_current_user(rejected_file), msg=rejected_file)
+                self.assertFalse(private_fs.is_private_path(rejected_file), msg=rejected_file)
+                with self.assertRaises(private_fs.UnsafeTargetError) as ctx_v:
+                    private_fs.verify_private_dir(rejected_dir)
+                self.assertEqual(ctx_v.exception.errno, errno.EPERM, msg=rejected_dir)
+                with self.assertRaises(private_fs.UnsafeTargetError) as ctx_c:
+                    private_fs.chmod_private(rejected_file)
+                self.assertEqual(ctx_c.exception.errno, errno.EPERM, msg=rejected_file)
+        self.assertEqual(sys_state["open_handles"], {})
+        self.assertEqual(sys_state["live_allocs"], {})
+
+        # 4. Unusual low-privileged group TokenOwner (e.g. BUILTIN\Users S-1-5-32-545): fail-closed
+        low_api, low_state = _make_fake_win32_api(
+            user_sid=user_sid, token_owner_sid=users_group_sid, path_specs=make_specs()
+        )
+        with _patch_win32_env(low_api):
+            self.assertTrue(private_fs.is_owned_by_current_user(r"C:\user_file.txt"))
+            self.assertTrue(private_fs.is_private_path(r"C:\user_file.txt"))
+            self.assertFalse(private_fs.is_owned_by_current_user(r"C:\users_grp_file.txt"))
+            self.assertFalse(private_fs.is_private_path(r"C:\users_grp_file.txt"))
+            with self.assertRaises(private_fs.UnsafeTargetError) as ctx_v:
+                private_fs.verify_private_dir(r"C:\users_grp_dir")
+            self.assertEqual(ctx_v.exception.errno, errno.EPERM)
+            with self.assertRaises(private_fs.UnsafeTargetError) as ctx_c:
+                private_fs.chmod_private(r"C:\users_grp_file.txt")
+            self.assertEqual(ctx_c.exception.errno, errno.EPERM)
+        self.assertEqual(low_state["open_handles"], {})
+        self.assertEqual(low_state["live_allocs"], {})
+
+        # 5. GetTokenInformation(TokenOwner) error paths fail closed across APIs with zero leaks
+        for bad_kwargs in (
+            {"get_token_owner_first_ok": True},
+            {"get_token_owner_first_err": 5},
+            {"get_token_owner_first_needed": 0},
+            {"get_token_owner_first_needed": 1},
+            {"get_token_owner_second_err": 87},
+            {"token_owner_sid_null": True},
+            {"token_owner_sid": ba_sid, "convert_sid_fail_for": {ba_sid}},
+        ):
+            err_api, err_state = _make_fake_win32_api(
+                user_sid=user_sid, path_specs=make_specs(), **bad_kwargs  # type: ignore[arg-type]
+            )
+            with _patch_win32_env(err_api):
+                self.assertFalse(
+                    private_fs.is_owned_by_current_user(r"C:\user_file.txt"), msg=str(bad_kwargs)
+                )
+                self.assertFalse(
+                    private_fs.is_private_path(r"C:\user_file.txt"), msg=str(bad_kwargs)
+                )
+                with self.assertRaises(OSError, msg=str(bad_kwargs)):
+                    private_fs.verify_private_dir(r"C:\user_dir")
+                with self.assertRaises(OSError, msg=str(bad_kwargs)):
+                    private_fs.chmod_private(r"C:\user_file.txt")
+            self.assertEqual(err_state["open_handles"], {}, msg=str(bad_kwargs))
+            self.assertEqual(err_state["live_allocs"], {}, msg=str(bad_kwargs))
 
     def test_windows_is_private_path_dacl_audit_matrix(self) -> None:
         user_sid = "S-1-5-21-100-200-1001"
@@ -1895,7 +2176,7 @@ class TestPrivateFsWindowsMocked(unittest.TestCase):
             self.assertEqual(state["get_ace_calls"], 0)
 
             # Malformed ACE/SID cases MUST fail BEFORE calling ConvertSidToStringSidW on ACE SID
-            # (only 2 calls per check: TokenUser SID + owner SID)
+            # (only 3 calls per check: TokenUser SID + TokenOwner SID + owner SID)
             for malformed_path in (
                 r"C:\trunc_hdr.txt",
                 r"C:\short_ace.txt",
@@ -1910,7 +2191,7 @@ class TestPrivateFsWindowsMocked(unittest.TestCase):
                 self.assertFalse(private_fs.is_private_path(malformed_path), msg=malformed_path)
                 self.assertEqual(
                     len(state["convert_sid_calls"]),
-                    2,
+                    3,
                     msg=f"ConvertSidToStringSidW unexpectedly called for malformed ACE in {malformed_path}",
                 )
 
@@ -2472,7 +2753,42 @@ class TestPrivateFsWindowsMocked(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Native Windows NTFS private_fs tests")
 class TestPrivateFsWindowsNative(unittest.TestCase):
+    def _read_ntfs_owner_sid(self, path: Path) -> str:
+        api = private_fs._load_win32_security_api()
+        handle = private_fs._win32_open_handle(
+            api,
+            os.path.abspath(str(path)),
+            private_fs._READ_CONTROL | private_fs._FILE_READ_ATTRIBUTES,
+            follow_symlinks=False,
+        )
+        try:
+            owner_psid = api.c_void_p()
+            sd_ptr = api.c_void_p()
+            rc = api.get_security_info(
+                handle,
+                private_fs._SE_FILE_OBJECT,
+                private_fs._OWNER_SECURITY_INFORMATION,
+                api.byref(owner_psid),
+                None,
+                None,
+                None,
+                api.byref(sd_ptr),
+            )
+            self.assertEqual(rc, 0, msg=f"GetSecurityInfo failed for {path}: {rc}")
+            try:
+                owner_sid = private_fs._win32_sid_to_str(api, owner_psid.value)
+            finally:
+                if sd_ptr.value:
+                    api.local_free(sd_ptr)
+            self.assertIsNotNone(owner_sid, msg=f"Owner SID was NULL for {path}")
+            assert owner_sid is not None
+            return owner_sid
+        finally:
+            api.close_handle(handle)
+
     def test_native_ntfs_mkdir_verify_chmod_exclusive_atomic_and_junction(self) -> None:
+        api = private_fs._load_win32_security_api()
+        expected_user_sid = private_fs._win32_current_user_sid(api)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             priv_dir = root / "priv_dir"
@@ -2480,6 +2796,7 @@ class TestPrivateFsWindowsNative(unittest.TestCase):
             private_fs.verify_private_dir(priv_dir)
             self.assertTrue(private_fs.is_owned_by_current_user(priv_dir))
             self.assertTrue(private_fs.is_private_path(priv_dir))
+            self.assertEqual(self._read_ntfs_owner_sid(priv_dir), expected_user_sid)
 
             # Wide parent directory (Authenticated Users Read) -> created file is still born private
             wide_parent = root / "wide_parent"
@@ -2510,6 +2827,7 @@ class TestPrivateFsWindowsNative(unittest.TestCase):
             finally:
                 os.close(fd)
             self.assertTrue(private_fs.is_private_path(excl))
+            self.assertEqual(self._read_ntfs_owner_sid(excl), expected_user_sid)
             self.assertFalse(private_fs.is_private_path(wide_parent))
 
             # atomic_write_private_text inside wide parent keeps target private & parent untouched
@@ -2517,15 +2835,15 @@ class TestPrivateFsWindowsNative(unittest.TestCase):
             private_fs.atomic_write_private_text(tok, '{"token": "ok"}\n')
             self.assertEqual(tok.read_bytes(), b'{"token": "ok"}\n')
             self.assertTrue(private_fs.is_private_path(tok))
+            self.assertEqual(self._read_ntfs_owner_sid(tok), expected_user_sid)
             self.assertFalse(private_fs.is_private_path(wide_parent))
 
-            # Under an elevated admin token (e.g. GitHub Actions Windows runners),
-            # stdlib mkdir() assigns BUILTIN\Administrators (TokenOwner) rather than
-            # TokenUser, so strict TokenUser ownership rejects chmod_private().
-            if not private_fs.is_owned_by_current_user(wide_parent):
-                with self.assertRaises(private_fs.UnsafeTargetError) as ctx_owner:
-                    private_fs.chmod_private(wide_parent)
-                self.assertEqual(ctx_owner.exception.errno, errno.EPERM)
+            # Both non-elevated (TokenUser owner) and elevated (privileged TokenOwner)
+            # tokens own directories created via stdlib mkdir() and can harden them.
+            self.assertTrue(private_fs.is_owned_by_current_user(wide_parent))
+            private_fs.chmod_private(wide_parent)
+            private_fs.verify_private_dir(wide_parent)
+            self.assertTrue(private_fs.is_private_path(wide_parent))
 
             # chmod_private hardens a TokenUser-owned directory whose DACL was widened
             owned_wide_dir = root / "owned_wide_dir"
