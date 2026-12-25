@@ -50,7 +50,7 @@ private_fs.atomic_write_private_text("/tmp/my-app-secrets/token.json", "{}\n")
 
 ```bash
 # 通过 uvx 直接运行（无需本地安装）
-uvx --from "py-zerokit==0.3.0" py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock,private_fs
+uvx --from "py-zerokit==0.3.1" py-zerokit-vendor sync --dest ./src/my_pkg/_vendor --modules toml,atomic_io,file_lock,private_fs
 
 # 或在已安装环境中调用
 python3 -m py_zerokit.vendor sync --dest ./scripts/_vendor --modules toml

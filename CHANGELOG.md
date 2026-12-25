@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-25
+
+### Fixed
+- `py_zerokit.private_fs`: on Windows, accept the current process's own `TokenOwner` SID alongside `TokenUser` when `TokenOwner` is privileged (`LOCAL SYSTEM` `S-1-5-18` or `BUILTIN\Administrators` `S-1-5-32-544`), so elevated administrator processes (such as elevated terminals and GitHub Actions `windows-latest` runners) no longer reject directories and files they created via standard library APIs (`Path.mkdir()`, `tempfile.mkdtemp()`, `open()`). Non-elevated tokens (`TokenOwner == TokenUser`) still strictly accept only `TokenUser` and reject `BUILTIN\Administrators`-owned objects, non-privileged group `TokenOwner` SIDs remain fail-closed rejected, and newly created private directories/files (`mkdir_private`, `create_private_exclusive_fd`, `atomic_write_private_*`) continue writing explicit `O:<user_sid>D:P(...)` so they remain owned by `TokenUser`.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
