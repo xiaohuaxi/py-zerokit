@@ -70,9 +70,9 @@ jobs:
             cd "$SMOKE_DIR"
             unset PYTHONPATH
             "$VENV_PY" -m pip install --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
-            "$VENV_CLI" sync --dest "$SMOKE_DIR/_vendor" --modules toml,atomic_io,file_lock
+            "$VENV_CLI" sync --dest "$SMOKE_DIR/_vendor" --modules toml,atomic_io,file_lock,private_fs
             "$VENV_CLI" check --dest "$SMOKE_DIR/_vendor"
-            "$VENV_PY" -c "import py_zerokit; from py_zerokit import toml, atomic_io, file_lock; assert toml.loads('a = {b = 1,}') == {'a': {'b': 1}}"
+            "$VENV_PY" -c "import py_zerokit; from py_zerokit import toml, atomic_io, file_lock, private_fs; assert toml.loads('a = {b = 1,}') == {'a': {'b': 1}}; assert private_fs.UnsafeTargetError is atomic_io.UnsafeTargetError"
           )
 
       - name: Run AST checks and unit tests

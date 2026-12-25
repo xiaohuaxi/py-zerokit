@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import inspect
 import os
 from pathlib import Path
 import stat
@@ -62,6 +63,60 @@ class TestAtomicIOPosix(unittest.TestCase):
                 self.assertEqual(Path(tmp, "rel.dat").read_bytes(), b"ok")
             finally:
                 os.chdir(old_cwd)
+
+    def test_relative_path_anchored_against_concurrent_cwd_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dir_a = root / "cwd_a"
+            dir_b = root / "cwd_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            tok_a = dir_a / "token.bin"
+            tok_b = dir_b / "token.bin"
+            tok_a.write_bytes(b"old-a")
+            tok_b.write_bytes(b"old-b")
+            old_cwd = os.getcwd()
+            real_open = os.open
+
+            # 1. CWD switches from dir_a to dir_b after parent dir_fd opens -> writes/replaces dir_a
+            switched = False
+
+            def open_with_chdir(path: str, flags: int, *args: int) -> int:
+                nonlocal switched
+                if (flags & os.O_CREAT) and not switched:
+                    switched = True
+                    os.chdir(dir_b)
+                return real_open(path, flags, *args)
+
+            os.chdir(dir_a)
+            try:
+                with mock.patch.object(atomic_io.os, "open", side_effect=open_with_chdir):
+                    atomic_io.atomic_write_bytes("token.bin", b"new-a")
+            finally:
+                os.chdir(old_cwd)
+            self.assertTrue(switched)
+            self.assertEqual(tok_a.read_bytes(), b"new-a")
+            self.assertEqual(tok_b.read_bytes(), b"old-b")
+            self.assertEqual([p.name for p in dir_a.iterdir()], ["token.bin"])
+            self.assertEqual([p.name for p in dir_b.iterdir()], ["token.bin"])
+
+            # 2. CWD switches before os.replace failure -> temp file in dir_a is cleaned up cleanly
+            os.chdir(dir_a)
+            try:
+                def chdir_and_fail_replace(_src: str, _dst: str) -> None:
+                    os.chdir(dir_b)
+                    raise OSError(errno.EXDEV, "simulated replace failure")
+
+                with mock.patch.object(atomic_io.os, "replace", side_effect=chdir_and_fail_replace):
+                    with self.assertRaises(OSError) as ctx_rep:
+                        atomic_io.atomic_write_bytes("token.bin", b"abort-a")
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(ctx_rep.exception.errno, errno.EXDEV)
+            self.assertEqual(tok_a.read_bytes(), b"new-a")
+            self.assertEqual(tok_b.read_bytes(), b"old-b")
+            self.assertEqual([p.name for p in dir_a.iterdir()], ["token.bin"])
+            self.assertEqual([p.name for p in dir_b.iterdir()], ["token.bin"])
 
     def test_mode_ignores_umask(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -339,6 +394,161 @@ class TestAtomicIOPosix(unittest.TestCase):
                 os.fstat(dir_fds[0])
             self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
 
+    def test_replace_file_posix_zero_retry_and_type_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src.bin"
+            dst = root / "dst.bin"
+            src.write_bytes(b"new-data")
+            dst.write_bytes(b"old-data")
+
+            atomic_io.replace_file(src, dst)
+            self.assertFalse(src.exists())
+            self.assertEqual(dst.read_bytes(), b"new-data")
+
+            with self.assertRaises(TypeError):
+                atomic_io.replace_file(b"src", dst)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                atomic_io.replace_file(dst, b"dst")  # type: ignore[arg-type]
+
+            replace_mock = mock.Mock(side_effect=_make_win_permission_error(32))
+            sleep_mock = mock.Mock()
+            with mock.patch.object(atomic_io.os, "replace", replace_mock):
+                with mock.patch.object(atomic_io.time, "sleep", sleep_mock):
+                    with self.assertRaises(PermissionError):
+                        atomic_io.replace_file(str(dst), str(root / "other.bin"))
+            self.assertEqual(replace_mock.call_count, 1)
+            sleep_mock.assert_not_called()
+
+    def test_dir_sync_false_skips_parent_dir_sync_and_validates_bool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "fast.txt"
+            real_open = os.open
+            real_fsync = os.fsync
+            open_paths: list[str] = []
+            fsync_count = 0
+
+            def tracking_open(path: str, flags: int, *args: int) -> int:
+                open_paths.append(path)
+                return real_open(path, flags, *args)
+
+            def tracking_fsync(fd: int) -> None:
+                nonlocal fsync_count
+                fsync_count += 1
+                real_fsync(fd)
+
+            with mock.patch.object(atomic_io.os, "open", side_effect=tracking_open):
+                with mock.patch.object(atomic_io.os, "fsync", side_effect=tracking_fsync):
+                    atomic_io.atomic_write_bytes(target, b"fast-bytes", dir_sync=False)
+            self.assertEqual(target.read_bytes(), b"fast-bytes")
+            self.assertEqual(len(open_paths), 1)
+            self.assertNotEqual(open_paths[0], str(root))
+            self.assertEqual(fsync_count, 1)
+
+            open_paths.clear()
+            fsync_count = 0
+            with mock.patch.object(atomic_io.os, "open", side_effect=tracking_open):
+                with mock.patch.object(atomic_io.os, "fsync", side_effect=tracking_fsync):
+                    atomic_io.atomic_write_text(target, "fast-text\n", dir_sync=False)
+            self.assertEqual(target.read_text(encoding="utf-8"), "fast-text\n")
+            self.assertEqual(len(open_paths), 1)
+            self.assertEqual(fsync_count, 1)
+
+            for bad_dir_sync in (0, 1, None, "true"):
+                with self.assertRaises(TypeError):
+                    atomic_io.atomic_write_bytes(target, b"x", dir_sync=bad_dir_sync)  # type: ignore[arg-type]
+                with self.assertRaises(TypeError):
+                    atomic_io.atomic_write_text(target, "x", dir_sync=bad_dir_sync)  # type: ignore[arg-type]
+
+    def test_short_write_returning_zero_or_negative_raises_eio_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "short.bin"
+            target.write_bytes(b"original")
+
+            for bad_ret in (0, -1):
+                opened_fds: list[int] = []
+                real_open = os.open
+
+                def tracking_open(path: str, flags: int, *args: int) -> int:
+                    fd = real_open(path, flags, *args)
+                    opened_fds.append(fd)
+                    return fd
+
+                with mock.patch.object(atomic_io.os, "open", side_effect=tracking_open):
+                    with mock.patch.object(atomic_io.os, "write", return_value=bad_ret):
+                        with self.assertRaises(OSError) as ctx:
+                            atomic_io.atomic_write_bytes(target, b"new-payload")
+                self.assertEqual(ctx.exception.errno, errno.EIO)
+                self.assertEqual(len(opened_fds), 2)
+                for fd in opened_fds:
+                    with self.assertRaises(OSError) as fd_ctx:
+                        os.fstat(fd)
+                    self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual([p.name for p in root.iterdir()], ["short.bin"])
+
+    def test_internal_atomic_write_hook_contract(self) -> None:
+        sig = inspect.signature(atomic_io._atomic_write_bytes_impl)
+        self.assertEqual(
+            list(sig.parameters),
+            ["path", "data", "mode", "dir_sync", "_open_tmp"],
+        )
+        self.assertEqual(sig.parameters["mode"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertEqual(sig.parameters["dir_sync"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertEqual(sig.parameters["_open_tmp"].kind, inspect.Parameter.KEYWORD_ONLY)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "hooked.bin"
+            seen_tmp: list[str] = []
+
+            def custom_open_tmp(tmp_path: str) -> int:
+                seen_tmp.append(tmp_path)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+                fd = os.open(tmp_path, flags, 0o600)
+                os.set_inheritable(fd, False)
+                return fd
+
+            fchmod_mock = mock.Mock(side_effect=AssertionError("fchmod must be skipped when mode=None"))
+            with mock.patch.object(atomic_io.os, "fchmod", fchmod_mock):
+                atomic_io._atomic_write_bytes_impl(
+                    target,
+                    b"hook-ok",
+                    mode=None,
+                    dir_sync=False,
+                    _open_tmp=custom_open_tmp,
+                )
+            self.assertEqual(len(seen_tmp), 1)
+            self.assertEqual(os.path.dirname(seen_tmp[0]), str(root))
+            self.assertEqual(target.read_bytes(), b"hook-ok")
+            fchmod_mock.assert_not_called()
+
+            # Failure after _open_tmp returns still closes fd and cleans up temp file
+            opened: list[int] = []
+
+            def failing_hook_open(tmp_path: str) -> int:
+                fd = custom_open_tmp(tmp_path)
+                opened.append(fd)
+                return fd
+
+            with mock.patch.object(atomic_io.os, "write", side_effect=OSError(errno.ENOSPC, "full")):
+                with self.assertRaises(OSError):
+                    atomic_io._atomic_write_bytes_impl(
+                        target,
+                        b"fail-hook",
+                        mode=None,
+                        dir_sync=False,
+                        _open_tmp=failing_hook_open,
+                    )
+            self.assertEqual(len(opened), 1)
+            with self.assertRaises(OSError) as fd_ctx:
+                os.fstat(opened[0])
+            self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+            self.assertEqual(target.read_bytes(), b"hook-ok")
+            self.assertEqual([p.name for p in root.iterdir()], ["hooked.bin"])
+
 
 class TestAtomicIOWindowsMocked(unittest.TestCase):
     def test_windows_skips_fchmod_and_dir_fsync_but_keeps_file_fsync(self) -> None:
@@ -505,6 +715,45 @@ class TestAtomicIOWindowsMocked(unittest.TestCase):
                 # Missing parent directory still raises FileNotFoundError
                 with self.assertRaises(FileNotFoundError):
                     atomic_io.atomic_write_bytes(root / "no_such_dir" / "a.txt", b"x")
+
+    def test_replace_file_windows_retries_and_non_retried_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src.bin"
+            dst = root / "dst.bin"
+            src.write_bytes(b"v2")
+            dst.write_bytes(b"v1")
+            real_replace = os.replace
+            attempts = 0
+            sleeps: list[float] = []
+
+            def flaky_replace(s: str, d: str) -> None:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise _make_win_permission_error(5)
+                if attempts == 2:
+                    raise _make_win_permission_error(32)
+                real_replace(s, d)
+
+            with mock.patch.object(atomic_io.os, "name", "nt"):
+                with mock.patch.object(atomic_io.os, "replace", side_effect=flaky_replace):
+                    with mock.patch.object(atomic_io.time, "sleep", side_effect=sleeps.append):
+                        atomic_io.replace_file(src, dst)
+            self.assertEqual(attempts, 3)
+            self.assertEqual(sleeps, [0.005, 0.010])
+            self.assertEqual(dst.read_bytes(), b"v2")
+
+            # Non-retried winerror fails immediately
+            replace_mock = mock.Mock(side_effect=_make_win_permission_error(19))
+            sleep_mock = mock.Mock()
+            with mock.patch.object(atomic_io.os, "name", "nt"):
+                with mock.patch.object(atomic_io.os, "replace", replace_mock):
+                    with mock.patch.object(atomic_io.time, "sleep", sleep_mock):
+                        with self.assertRaises(PermissionError):
+                            atomic_io.replace_file(dst, root / "dst2.bin")
+            self.assertEqual(replace_mock.call_count, 1)
+            sleep_mock.assert_not_called()
 
 
 @unittest.skipUnless(os.name == "nt", "Native Windows atomic_io tests")

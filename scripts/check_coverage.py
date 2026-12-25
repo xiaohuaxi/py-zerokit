@@ -27,6 +27,7 @@ OWNED_MODULES: tuple[str, ...] = (
     "toml",
     "atomic_io",
     "file_lock",
+    "private_fs",
     "vendor",
 )
 MIN_STMT_PCT = 95.0

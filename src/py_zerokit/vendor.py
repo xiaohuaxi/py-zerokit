@@ -24,6 +24,7 @@ _MANAGED_HEADER_PREFIX = "# Managed by py-zerokit-vendor"
 _PUBLIC_MODULES: dict[str, tuple[str, ...]] = {
     "atomic_io": (),
     "file_lock": (),
+    "private_fs": ("atomic_io",),
     "toml": ("_tomli",),
 }
 
@@ -36,6 +37,7 @@ _BASE_FILES: tuple[str, ...] = (
 _MODULE_FILES: dict[str, tuple[str, ...]] = {
     "atomic_io": ("atomic_io.py",),
     "file_lock": ("file_lock.py",),
+    "private_fs": ("private_fs.py",),
     "toml": ("toml.py",),
     "_tomli": (
         "THIRD_PARTY_NOTICES",
@@ -576,7 +578,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mode_grp = sync_p.add_mutually_exclusive_group(required=True)
     mode_grp.add_argument(
         "--modules",
-        help="Comma-separated modules to vendor (atomic_io, file_lock, toml).",
+        help="Comma-separated modules to vendor (atomic_io, file_lock, private_fs, toml).",
     )
     mode_grp.add_argument(
         "--refresh",

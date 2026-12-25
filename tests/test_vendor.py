@@ -38,6 +38,7 @@ class TestVendorCLI(unittest.TestCase):
             self.assertTrue((pkg / "LICENSE").is_file())
             self.assertTrue((pkg / "py.typed").is_file())
             self.assertFalse((pkg / "vendor.py").exists())
+            self.assertFalse((pkg / "private_fs.py").exists())
             self.assertFalse((pkg / "THIRD_PARTY_NOTICES").exists())
             self.assertFalse((pkg / "_tomli").exists())
 
@@ -45,6 +46,34 @@ class TestVendorCLI(unittest.TestCase):
             self.assertIn(f"py-zerokit=={py_zerokit.__version__}", manifest)
             self.assertIn("# modules: atomic_io", manifest)
             self.assertNotIn(str(tmp), manifest)
+
+            rc2, out2, err2 = self._run_cli("check", "--dest", str(dest))
+            self.assertEqual(rc2, 0, msg=err2)
+            self.assertIn("OK:", out2)
+
+    def test_sync_private_fs_pulls_atomic_io_closure_and_omits_tomli_and_vendor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "_vendor"
+            rc, out, err = self._run_cli("sync", "--dest", str(dest), "--modules", "private_fs")
+            self.assertEqual(rc, 0, msg=err)
+            self.assertIn("private_fs", out)
+
+            pkg = dest / "py_zerokit"
+            self.assertTrue((pkg / "private_fs.py").is_file())
+            self.assertTrue((pkg / "atomic_io.py").is_file())
+            self.assertTrue((pkg / "__init__.py").is_file())
+            self.assertTrue((pkg / "LICENSE").is_file())
+            self.assertTrue((pkg / "py.typed").is_file())
+            self.assertFalse((pkg / "file_lock.py").exists())
+            self.assertFalse((pkg / "toml.py").exists())
+            self.assertFalse((pkg / "vendor.py").exists())
+            self.assertFalse((pkg / "THIRD_PARTY_NOTICES").exists())
+            self.assertFalse((pkg / "_tomli").exists())
+
+            manifest = (dest / "vendor.txt").read_text(encoding="utf-8")
+            self.assertIn("# modules: private_fs", manifest)
+            self.assertIn("# sha256 py_zerokit/atomic_io.py ", manifest)
+            self.assertIn("# sha256 py_zerokit/private_fs.py ", manifest)
 
             rc2, out2, err2 = self._run_cli("check", "--dest", str(dest))
             self.assertEqual(rc2, 0, msg=err2)
@@ -663,20 +692,33 @@ class TestVendorCLI(unittest.TestCase):
             pkg_root.mkdir()
             (pkg_root / "__init__.py").write_text("", encoding="utf-8")
             rc, _, err = self._run_cli(
-                "sync", "--dest", str(pkg_root / "_vendor"), "--modules", "toml,atomic_io,file_lock"
+                "sync",
+                "--dest",
+                str(pkg_root / "_vendor"),
+                "--modules",
+                "toml,atomic_io,file_lock,private_fs",
             )
             self.assertEqual(rc, 0, msg=err)
 
             type_a_script = textwrap.dedent(
                 """
                 import pathlib, sys
-                from mypkg._vendor.py_zerokit import atomic_io, file_lock, toml
+                from mypkg._vendor.py_zerokit import atomic_io, file_lock, private_fs, toml
 
                 assert "py_zerokit" not in sys.modules
+                assert private_fs.UnsafeTargetError is atomic_io.UnsafeTargetError
+                assert private_fs.DirectorySyncError is atomic_io.DirectorySyncError
                 assert toml.loads("v = {k = 1,}") == {"v": {"k": 1}}
                 out = pathlib.Path(sys.argv[1]) / "a.txt"
                 atomic_io.atomic_write_text(out, "ok")
                 assert out.read_text(encoding="utf-8") == "ok"
+                priv_dir = pathlib.Path(sys.argv[1]) / "priv_dir"
+                private_fs.mkdir_private(priv_dir)
+                private_fs.verify_private_dir(priv_dir)
+                priv_file = priv_dir / "secret.txt"
+                private_fs.atomic_write_private_text(priv_file, "secret\\n")
+                assert priv_file.read_text(encoding="utf-8") == "secret\\n"
+                assert private_fs.is_private_path(priv_file)
                 with file_lock.acquire(pathlib.Path(sys.argv[1]) / "a.lock", blocking=True):
                     pass
                 """

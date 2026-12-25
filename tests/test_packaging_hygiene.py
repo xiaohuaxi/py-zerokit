@@ -41,7 +41,7 @@ class TestPackagingHygiene(unittest.TestCase):
         code = (
             "import sys, py_zerokit\n"
             "assert py_zerokit.__all__ == ['__version__']\n"
-            "for sub in ('toml', '_tomli', 'atomic_io', 'file_lock', 'vendor'):\n"
+            "for sub in ('toml', '_tomli', 'atomic_io', 'file_lock', 'private_fs', 'vendor'):\n"
             "    assert f'py_zerokit.{sub}' not in sys.modules, sub\n"
         )
         proc = subprocess.run(
@@ -85,6 +85,13 @@ class TestPackagingHygiene(unittest.TestCase):
                                 actual.add(alias.name)
             self.assertNotIn("vendor", actual)
             self.assertEqual(actual, set(declared), msg=f"Dep mismatch for {mod_name}")
+            # Ensure _PUBLIC_MODULES is transitively closed so 1-hop resolution is complete
+            for dep in declared:
+                if dep in public_map:
+                    self.assertTrue(
+                        set(public_map[dep]).issubset(set(declared)),
+                        msg=f"Transitive dep missing for {mod_name} via {dep}",
+                    )
 
     def test_readme_is_pypi_safe(self) -> None:
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

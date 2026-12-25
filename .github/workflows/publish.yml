@@ -69,6 +69,7 @@ jobs:
               "py_zerokit/toml.py",
               "py_zerokit/atomic_io.py",
               "py_zerokit/file_lock.py",
+              "py_zerokit/private_fs.py",
               "py_zerokit/vendor.py",
               "py_zerokit/_tomli/__init__.py",
               "py_zerokit/_tomli/_parser.py",
@@ -103,9 +104,9 @@ jobs:
             cd "$SMOKE_DIR"
             unset PYTHONPATH
             "$VENV_PY" -m pip install --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
-            "$VENV_CLI" sync --dest "$SMOKE_DIR/_vendor" --modules toml,atomic_io,file_lock
+            "$VENV_CLI" sync --dest "$SMOKE_DIR/_vendor" --modules toml,atomic_io,file_lock,private_fs
             "$VENV_CLI" check --dest "$SMOKE_DIR/_vendor"
-            "$VENV_PY" -c "import py_zerokit; from py_zerokit import toml, atomic_io, file_lock; assert toml.TOML_SPEC == '1.1.0'"
+            "$VENV_PY" -c "import py_zerokit; from py_zerokit import toml, atomic_io, file_lock, private_fs; assert toml.TOML_SPEC == '1.1.0'; assert private_fs.UnsafeTargetError is atomic_io.UnsafeTargetError"
           )
 
       - name: Upload built distributions
