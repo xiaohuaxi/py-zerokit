@@ -2519,10 +2519,29 @@ class TestPrivateFsWindowsNative(unittest.TestCase):
             self.assertTrue(private_fs.is_private_path(tok))
             self.assertFalse(private_fs.is_private_path(wide_parent))
 
-            # chmod_private hardens wide directory
-            private_fs.chmod_private(wide_parent)
-            private_fs.verify_private_dir(wide_parent)
-            self.assertTrue(private_fs.is_private_path(wide_parent))
+            # Under an elevated admin token (e.g. GitHub Actions Windows runners),
+            # stdlib mkdir() assigns BUILTIN\Administrators (TokenOwner) rather than
+            # TokenUser, so strict TokenUser ownership rejects chmod_private().
+            if not private_fs.is_owned_by_current_user(wide_parent):
+                with self.assertRaises(private_fs.UnsafeTargetError) as ctx_owner:
+                    private_fs.chmod_private(wide_parent)
+                self.assertEqual(ctx_owner.exception.errno, errno.EPERM)
+
+            # chmod_private hardens a TokenUser-owned directory whose DACL was widened
+            owned_wide_dir = root / "owned_wide_dir"
+            private_fs.mkdir_private(owned_wide_dir)
+            widen = subprocess.run(
+                ["icacls", str(owned_wide_dir), "/grant", "*S-1-5-11:(OI)(CI)R"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(widen.returncode, 0, msg=widen.stdout + widen.stderr)
+            self.assertTrue(private_fs.is_owned_by_current_user(owned_wide_dir))
+            self.assertFalse(private_fs.is_private_path(owned_wide_dir))
+            private_fs.chmod_private(owned_wide_dir)
+            private_fs.verify_private_dir(owned_wide_dir)
+            self.assertTrue(private_fs.is_private_path(owned_wide_dir))
 
             # NTFS directory junction rejected everywhere
             real_target = root / "real_dir"
